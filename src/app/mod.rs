@@ -7,6 +7,8 @@
 pub mod apps;
 pub mod instance;
 pub mod ipc;
+#[cfg(windows)]
+mod key_hook;
 pub mod log;
 pub mod login;
 pub mod power;
@@ -248,6 +250,14 @@ pub fn run() -> Result<()> {
     GlobalHotKeyEvent::set_event_handler(Some(move |e| {
         let _ = proxy.send_event(UserEvent::HotKey(e));
     }));
+    // F-key shortcuts also come through a keyboard hook, for apps that take them first.
+    #[cfg(windows)]
+    {
+        let proxy = Mutex::new(event_loop.create_proxy());
+        key_hook::start(move |e| {
+            let _ = proxy.lock().unwrap().send_event(UserEvent::HotKey(e));
+        });
+    }
     let proxy = event_loop.create_proxy();
     MenuEvent::set_event_handler(Some(move |e| {
         let _ = proxy.send_event(UserEvent::Menu(e));
@@ -456,6 +466,24 @@ impl App {
                 Err(e) => log::write(&format!("invalid shortcut {}: {e}", extra.hotkey)),
             }
         }
+        self.sync_key_hook();
+    }
+
+    /// Hands the keyboard hook every shortcut this app holds right now, so they win over the
+    /// app in front. Only keys this app registered: one another app holds stays theirs.
+    fn sync_key_hook(&self) {
+        #[cfg(windows)]
+        {
+            let held: Vec<HotKey> = self
+                .dictation
+                .iter()
+                .copied()
+                .chain(self.extra.values().map(|(hk, _)| *hk))
+                .chain(self.cancel)
+                .chain(self.digit_keys.values().map(|(hk, _)| *hk))
+                .collect();
+            key_hook::set(&held);
+        }
     }
 
     /// Releases the dictation and extra shortcuts (the cancel key is handled separately).
@@ -466,6 +494,7 @@ impl App {
         for (_, (hk, _)) in self.extra.drain() {
             let _ = self.hotkeys.unregister(hk);
         }
+        self.sync_key_hook();
     }
 
     /// The cancel key is only registered while recording, so it never steals Esc otherwise.
@@ -480,12 +509,18 @@ impl App {
                 }
             }
         }
+        self.sync_key_hook();
     }
 
     /// While dictating to T3, the number keys (top row and numpad) pick the thread, 0 switches
     /// to a new thread and then 1 and up pick its project. Only registered then, so they
     /// never steal digits otherwise.
     fn set_digit_keys(&mut self, active: bool) {
+        self.register_digit_keys(active);
+        self.sync_key_hook();
+    }
+
+    fn register_digit_keys(&mut self, active: bool) {
         use global_hotkey::hotkey::Code;
         for (_, (hk, _)) in self.digit_keys.drain() {
             let _ = self.hotkeys.unregister(hk);

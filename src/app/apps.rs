@@ -97,6 +97,12 @@ pub enum T3Target {
 /// How many recent threads (and projects) the card offers, picked with the number keys 1 to this.
 pub const RECENT_THREADS: usize = 6;
 
+/// SQL condition for the events T3 Code logs when a thread is visited, on `orchestration_events e`.
+/// Newer T3 builds (since 2026-11-19) log `thread.visit-recorded` instead of `thread.visited`.
+/// Subagent threads get visits too when their parent opens; they aren't threads you dictate to.
+#[cfg(windows)]
+const VISITS: &str = "e.event_type IN ('thread.visited', 'thread.visit-recorded') AND e.stream_id NOT LIKE 'thread:subagent:%'";
+
 /// T3's state database, read-only, not immutable, so visits still sitting in the WAL file are seen too.
 #[cfg(windows)]
 pub(crate) fn open_state(home: &std::path::Path) -> anyhow::Result<rusqlite::Connection> {
@@ -129,13 +135,13 @@ pub fn recent() -> (Vec<T3Thread>, Vec<T3Project>) {
 /// Projects ordered by when the user last opened one of their threads; deleted ones are left out.
 #[cfg(windows)]
 fn recent_projects_in(conn: &rusqlite::Connection, limit: usize) -> anyhow::Result<Vec<T3Project>> {
-    let mut query = conn.prepare(
+    let mut query = conn.prepare(&format!(
         "SELECT t.project_id, COALESCE(p.title, ''), MAX(json_extract(e.payload_json, '$.opens.openedAt')) AS opened
          FROM orchestration_events e JOIN orchestration_v2_projection_threads t ON t.thread_id = e.stream_id
          JOIN projection_projects p ON p.project_id = t.project_id
-         WHERE e.event_type = 'thread.visited' AND p.deleted_at IS NULL
-         GROUP BY t.project_id HAVING opened IS NOT NULL ORDER BY opened DESC LIMIT ?1",
-    )?;
+         WHERE {VISITS} AND p.deleted_at IS NULL
+         GROUP BY t.project_id HAVING opened IS NOT NULL ORDER BY opened DESC LIMIT ?1"
+    ))?;
     let rows = query.query_map([limit as i64], |row| Ok(T3Project { id: row.get(0)?, title: row.get(1)? }))?;
     Ok(rows.flatten().filter(|p| is_project_id(&p.id)).collect())
 }
@@ -144,13 +150,13 @@ fn recent_projects_in(conn: &rusqlite::Connection, limit: usize) -> anyhow::Resu
 /// archived and deleted threads, and threads of deleted projects, are left out.
 #[cfg(windows)]
 fn recent_threads_in(conn: &rusqlite::Connection, limit: usize) -> anyhow::Result<Vec<T3Thread>> {
-    let mut query = conn.prepare(
+    let mut query = conn.prepare(&format!(
         "SELECT e.stream_id, t.project_id, COALESCE(p.title, ''), COALESCE(t.title, ''), MAX(json_extract(e.payload_json, '$.opens.openedAt')) AS opened
          FROM orchestration_events e JOIN orchestration_v2_projection_threads t ON t.thread_id = e.stream_id
          JOIN projection_projects p ON p.project_id = t.project_id
-         WHERE e.event_type = 'thread.visited' AND t.archived_at IS NULL AND t.deleted_at IS NULL AND p.deleted_at IS NULL
-         GROUP BY e.stream_id HAVING opened IS NOT NULL ORDER BY opened DESC LIMIT ?1",
-    )?;
+         WHERE {VISITS} AND t.archived_at IS NULL AND t.deleted_at IS NULL AND p.deleted_at IS NULL
+         GROUP BY e.stream_id HAVING opened IS NOT NULL ORDER BY opened DESC LIMIT ?1"
+    ))?;
     let rows = query.query_map([limit as i64], |row| Ok(T3Thread { id: row.get(0)?, project: row.get(1)?, project_title: row.get(2)?, title: row.get(3)? }))?;
     Ok(rows.flatten().filter(|t| is_thread_id(&t.id) && is_project_id(&t.project)).collect())
 }
@@ -244,13 +250,17 @@ pub fn thread(_id: &str) -> Option<T3Thread> {
 /// T3 also logs a visit when a thread that is open somewhere gets new agent activity, so the
 /// newest visit can be a busy background thread. `opens.openedAt` is set only when the user
 /// opens a thread, and those visits copy it, so the newest `openedAt` is the one they opened.
-/// Returns that thread's id and its project's id.
+/// Returns that thread's id and its project's id (from the visit, or from the thread itself:
+/// `thread.visit-recorded` no longer carries `projectId`).
 #[cfg(windows)]
 fn last_opened_thread_in(conn: &rusqlite::Connection) -> anyhow::Result<(String, String)> {
     let (id, project): (String, String) = conn.query_row(
-        "SELECT stream_id, json_extract(payload_json, '$.projectId') FROM orchestration_events
-         WHERE event_type = 'thread.visited' AND json_extract(payload_json, '$.opens.openedAt') IS NOT NULL
-         ORDER BY json_extract(payload_json, '$.opens.openedAt') DESC, sequence DESC LIMIT 1",
+        &format!(
+            "SELECT e.stream_id, COALESCE(json_extract(e.payload_json, '$.projectId'), t.project_id)
+             FROM orchestration_events e LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id = e.stream_id
+             WHERE {VISITS} AND json_extract(e.payload_json, '$.opens.openedAt') IS NOT NULL
+             ORDER BY json_extract(e.payload_json, '$.opens.openedAt') DESC, e.sequence DESC LIMIT 1"
+        ),
         [],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
@@ -399,6 +409,7 @@ mod tests {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE orchestration_events (sequence INTEGER, stream_id TEXT, event_type TEXT, payload_json TEXT);
+             CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, project_id TEXT);
              INSERT INTO orchestration_events VALUES
                (1, 'bbbb', 'thread.visited', '{\"projectId\":\"mcp:p1\",\"opens\":{\"openedAt\":1000}}'),
                (2, 'aaaa', 'thread.visited', '{\"projectId\":\"mcp:p2\",\"opens\":{\"openedAt\":2000}}'),
@@ -438,6 +449,32 @@ mod tests {
         assert_eq!(recent_threads_in(&conn, 1).unwrap().len(), 1);
         let projects: Vec<_> = recent_projects_in(&conn, 6).unwrap().into_iter().map(|p| p.title).collect();
         assert_eq!(projects, ["One", "Two"]);
+    }
+
+    /// Newer T3 builds log `thread.visit-recorded`, without `projectId`, and also visit subagent threads.
+    #[cfg(windows)]
+    #[test]
+    fn newer_visit_events_count_and_subagents_do_not() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE orchestration_events (sequence INTEGER, stream_id TEXT, event_type TEXT, payload_json TEXT);
+             CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, project_id TEXT, title TEXT, archived_at TEXT, deleted_at TEXT);
+             CREATE TABLE projection_projects (project_id TEXT, title TEXT, deleted_at TEXT);
+             INSERT INTO projection_projects VALUES ('mcp:p1', 'One', NULL), ('mcp:p2', 'Two', NULL);
+             INSERT INTO orchestration_v2_projection_threads VALUES
+               ('old', 'mcp:p1', 'Old', NULL, NULL), ('new', 'mcp:p2', 'New', NULL, NULL),
+               ('thread:subagent:abc', 'mcp:p2', 'review:aa', NULL, NULL);
+             INSERT INTO orchestration_events VALUES
+               (1, 'old', 'thread.visited', '{\"projectId\":\"mcp:p1\",\"opens\":{\"openedAt\":1000}}'),
+               (3, 'new', 'thread.visit-recorded', '{\"lastVisitedAt\":\"x\",\"opens\":{\"openedAt\":2000}}'),
+               (4, 'thread:subagent:abc', 'thread.visit-recorded', '{\"opens\":{\"openedAt\":2001}}');",
+        )
+        .unwrap();
+        let titles: Vec<_> = recent_threads_in(&conn, 6).unwrap().into_iter().map(|t| t.title).collect();
+        assert_eq!(titles, ["New", "Old"]);
+        assert_eq!(last_opened_thread_in(&conn).unwrap(), ("new".to_string(), "mcp:p2".to_string()));
+        let projects: Vec<_> = recent_projects_in(&conn, 6).unwrap().into_iter().map(|p| p.title).collect();
+        assert_eq!(projects, ["Two", "One"]);
     }
 
     #[test]

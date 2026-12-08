@@ -164,9 +164,12 @@ impl SettingsApp {
     pub(super) fn read_captured_keys(&mut self, ctx: &egui::Context) {
         // Finish on the first non-modifier key; modifiers come from the live keyboard
         // state, which is more reliable than the event's own copy (e.g. Ctrl+Alt on Windows).
+        // egui also sends Shift, Ctrl, Alt and Super as key presses; those only add a modifier.
         let pressed = ctx.input(|i| {
             i.events.iter().find_map(|e| match e {
-                egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } => Some((*key, *modifiers | i.modifiers)),
+                egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } if !is_modifier_key(*key) => {
+                    Some((*key, *modifiers | i.modifiers))
+                }
                 _ => None,
             })
         });
@@ -254,8 +257,33 @@ pub(super) fn modifier_names(mods: egui::Modifiers) -> Vec<&'static str> {
 /// "Ctrl + Alt + Space" for the keys currently held down.
 pub(super) fn held_keys(mods: egui::Modifiers, keys: &std::collections::HashSet<egui::Key>) -> String {
     let mut parts: Vec<&str> = modifier_names(mods);
-    let mut others: Vec<&str> = keys.iter().map(|k| k.name()).collect();
+    let mut others: Vec<&str> = keys.iter().filter(|k| !is_modifier_key(**k)).map(|k| k.name()).collect();
     others.sort();
     parts.extend(others);
     parts.join(" + ")
+}
+
+/// Shift, Ctrl, Alt and Super (either side): part of a shortcut, never the key that ends it.
+pub(super) fn is_modifier_key(key: egui::Key) -> bool {
+    use egui::Key::*;
+    matches!(key, ShiftLeft | ShiftRight | ControlLeft | ControlRight | AltLeft | AltRight | SuperLeft | SuperRight)
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use super::*;
+
+    #[test]
+    fn modifier_keys_do_not_end_a_capture() {
+        assert!(is_modifier_key(egui::Key::ShiftLeft));
+        assert!(is_modifier_key(egui::Key::ControlRight));
+        assert!(!is_modifier_key(egui::Key::F5));
+    }
+
+    #[test]
+    fn held_keys_shows_modifier_once() {
+        let mods = egui::Modifiers { shift: true, ..Default::default() };
+        let keys = [egui::Key::ShiftLeft, egui::Key::F5].into_iter().collect();
+        assert_eq!(held_keys(mods, &keys), "Shift + F5");
+    }
 }

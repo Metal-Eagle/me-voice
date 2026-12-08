@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.4.5 - 2026-12-08
+
+- Fixed: your shortcuts work again while T3 Code is in front. Newer T3 Code builds take keys such as F5 and F6 before Windows passes them on; me-voice now catches its own shortcuts first, for every key you set.
+- Fixed: you can set a shortcut with Shift, Ctrl, Alt or the Windows key again (Shift+F5, say). Pressing the modifier ended the capture straight away and gave "Shift+ShiftLeft is already used by another app".
+- Fixed: **Dictate to T3 Code** offered only threads you opened before 19 November. Newer T3 Code builds log thread visits under another name; me-voice reads both again, and leaves out subagent threads.
+
 ## 2.4.4 - 2026-11-25
 
 - Fixed (macOS): me-voice sometimes quit unexpectedly while pasting, often when you switched windows before the text was in. Pasting, undo ("scratch that") and copying the selection now press their shortcut on the app's main thread, which macOS requires. Other keyboard layouts such as AZERTY and Dvorak keep working.
