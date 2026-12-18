@@ -155,6 +155,9 @@ pub struct Settings {
     pub context_clipboard: bool,
     /// Send the context to Claude too (local servers always get it).
     pub context_to_claude: bool,
+    /// Start text sent to T3 Code with `$me `, so T3 doesn't tell the agent the message came
+    /// through its tools instead of from you (T3 skips that note for `$word` messages).
+    pub t3_send_as_me: bool,
 }
 
 /// A named set of setting changes for some apps (see `profiles::effective`).
@@ -237,6 +240,7 @@ impl Default for Settings {
             context: ContextLevel::Off,
             context_clipboard: false,
             context_to_claude: false,
+            t3_send_as_me: true,
         }
     }
 }
@@ -341,6 +345,13 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn t3_send_as_me_is_on_by_default_and_for_old_settings_files() {
+        assert!(Settings::default().t3_send_as_me);
+        assert!(serde_json::from_str::<Settings>("{\"hotkey\":\"F6\"}").unwrap().t3_send_as_me);
+        assert!(!serde_json::from_str::<Settings>("{\"t3SendAsMe\":false}").unwrap().t3_send_as_me);
+    }
 
     #[test]
     fn insert_mode_t3_round_trips_as_t3() {

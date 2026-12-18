@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.4.6 - 2026-12-18
+
+- New: **Send to T3 Code as me** (Behaviour page, on by default). Messages me-voice sends to a T3 thread now start with `$me`, so the agent reads them as yours instead of "sent through T3 Code's tools, not by the user". Slash commands such as `/compact` are sent unchanged. Turn it off to send your words exactly as spoken.
+
 ## 2.4.5 - 2026-12-08
 
 - Fixed: your shortcuts work again while T3 Code is in front. Newer T3 Code builds take keys such as F5 and F6 before Windows passes them on; me-voice now catches its own shortcuts first, for every key you set.

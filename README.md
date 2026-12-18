@@ -64,7 +64,7 @@ A menu on the left with these pages:
   - **How it works**: *Hold or tap* (default) starts on press; a quick tap keeps listening until you tap again, and holding it while talking stops when you let go. *Hold only* listens while the key is held and stops when you let go. *Tap only* toggles on each press and ignores releases. The hold threshold applies to *Hold or tap* only.
   - **More shortcuts**: add extra shortcuts that work like the dictation shortcut but do something else: *Dictate with profile* dictates with the profile you name, *Paste last dictation* pastes the previous text again, and *Fix last dictation* opens the fix window. A shortcut that equals the dictation shortcut or another extra one shows a warning and should be changed.
 - **Speech**: microphone (or the system default), model, download status, language, the **live preview model**, and **Speed**: transcribe while you talk, low-power mode for slower computers, and CPU threads. If the chosen microphone is unplugged, the system default is used.
-- **Behaviour**: paste via clipboard (default) or type out; free memory after N minutes idle; beeps; start at login.
+- **Behaviour**: paste via clipboard (default) or type out; free memory after N minutes idle; beeps; start at login. With T3 Code installed, **Send to T3 Code as me** (on by default) starts messages sent to a T3 thread with `$me`, so the agent reads them as yours instead of as sent through T3's tools.
 - **Words**: add, edit and remove snippets right in the window; dictionary words (one per line); filler-word removal; spoken formatting.
 - **About**: version, plus buttons to open the models and settings folders.
 

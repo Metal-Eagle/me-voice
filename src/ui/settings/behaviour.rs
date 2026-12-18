@@ -18,6 +18,11 @@ impl SettingsApp {
                         ui.selectable_value(&mut self.edit.insert_mode, InsertMode::Type, "Typing");
                     });
             });
+            if self.t3_installed {
+                setting_row(ui, "Send to T3 Code as me", "Starts messages sent to a T3 thread with \"$me\", so the agent reads them as yours, not as sent by a tool.", |ui| {
+                    toggle(ui, &mut self.edit.t3_send_as_me);
+                });
+            }
             setting_row(ui, "Press Enter after pasting", "Sends the text right away, for chat apps. A send word does it once.", |ui| {
                 toggle(ui, &mut self.edit.press_enter_after_paste);
             });

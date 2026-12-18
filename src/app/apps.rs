@@ -319,6 +319,7 @@ pub fn t3_send(text: &str, target: Option<&T3Target>) -> anyhow::Result<()> {
     if text.trim().is_empty() {
         bail!("no message to send");
     }
+    let text = &as_me(text, crate::settings::Settings::load().t3_send_as_me);
     let mut child = Command::new(&cli)
         .args(args)
         .stdin(Stdio::piped())
@@ -366,6 +367,20 @@ pub fn t3_send(text: &str, target: Option<&T3Target>) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Marks a message to T3 as typed by you. T3 tells the agent that anything sent through its CLI
+/// "came through T3 Code's tools, not from the user", except for messages starting with `/` or
+/// a `$word`; so `$me ` goes in front. Slash commands keep their `/` first and are left alone.
+const AS_ME_PREFIX: &str = "$me ";
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn as_me(text: &str, on: bool) -> String {
+    let start = text.trim_start();
+    if !on || start.starts_with('/') || start.starts_with(AS_ME_PREFIX) || start == AS_ME_PREFIX.trim_end() {
+        return text.to_string();
+    }
+    format!("{AS_ME_PREFIX}{start}")
+}
+
 /// T3 Code only exists on Windows here.
 #[cfg(not(windows))]
 pub fn t3_send(_text: &str, _target: Option<&T3Target>) -> anyhow::Result<()> {
@@ -375,6 +390,18 @@ pub fn t3_send(_text: &str, _target: Option<&T3Target>) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn as_me_puts_the_prefix_in_front_once() {
+        assert_eq!(as_me("Fix the build", true), "$me Fix the build");
+        assert_eq!(as_me("  Fix the build", true), "$me Fix the build");
+        assert_eq!(as_me("Fix the build", false), "Fix the build");
+        assert_eq!(as_me("$me Fix the build", true), "$me Fix the build");
+        assert_eq!(as_me("$me", true), "$me");
+        assert_eq!(as_me("$media budget", true), "$me $media budget");
+        assert_eq!(as_me("/compact", true), "/compact");
+        assert_eq!(as_me("line one\nline two", true), "$me line one\nline two");
+    }
 
     #[test]
     fn t3_code_exe_matches_t3_only() {
