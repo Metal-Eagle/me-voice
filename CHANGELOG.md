@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.5.0 - 2026-12-21
+
+- Faster: speech recognition is much quicker. Whisper large-v3-turbo transcribes a short dictation about 3–4× faster (6–9 s down to about 2 s), the FUTO models 15–35% faster, and the first dictation after start no longer waits for extra memory to be set up.
+- Faster: the live preview keeps up while you talk. It uses the smallest downloaded model that fits your language when your chosen preview model isn't on this PC, stops as soon as you stop talking, and skips silence.
+- Faster on slower computers: me-voice uses only the fast cores on newer Intel CPUs and splits long dictations at a short pause, so each piece is ready sooner.
+- Faster (macOS): speech recognition uses the GPU (Metal) on Apple Silicon.
+- Includes everything from 2.4.5 and 2.4.6 below (neither was published on GitHub).
+
 ## 2.4.6 - 2026-12-18
 
 - New: **Send to T3 Code as me** (Behaviour page, on by default). Messages me-voice sends to a T3 thread now start with `$me`, so the agent reads them as yours instead of "sent through T3 Code's tools, not by the user". Slash commands such as `/compact` are sent unchanged. Turn it off to send your words exactly as spoken.
