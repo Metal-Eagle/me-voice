@@ -3,6 +3,9 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
@@ -23,6 +26,13 @@ pub type Snippets = BTreeMap<String, String>;
 /// `commands.json`: spoken phrase -> text to insert wherever the phrase is said.
 pub type Commands = BTreeMap<String, String>;
 
+type FileStamp = (PathBuf, SystemTime, u64);
+
+fn file_stamp(path: &PathBuf) -> Option<FileStamp> {
+    let meta = fs::metadata(path).ok()?;
+    Some((path.clone(), meta.modified().ok()?, meta.len()))
+}
+
 fn load_json<T: Default + for<'de> Deserialize<'de> + Serialize>(name: &str) -> T {
     let path = config_dir().join(name);
     match fs::read_to_string(&path) {
@@ -38,9 +48,21 @@ fn load_json<T: Default + for<'de> Deserialize<'de> + Serialize>(name: &str) -> 
 }
 
 pub fn load_dictionary() -> Dictionary {
+    static CACHE: OnceLock<Mutex<Option<(FileStamp, Dictionary)>>> = OnceLock::new();
+    let path = config_dir().join("dictionary.json");
+    let legacy = config_dir().join("snippets.json");
+    if !legacy.exists() {
+        if let Some(stamp) = file_stamp(&path) {
+            let guard = CACHE.get_or_init(|| Mutex::new(None)).lock().unwrap();
+            if let Some((cached_stamp, dict)) = guard.as_ref() {
+                if *cached_stamp == stamp {
+                    return dict.clone();
+                }
+            }
+        }
+    }
     let mut dict: Dictionary = load_json("dictionary.json");
     // Snippets used to live in their own file: fold it in once, keeping a backup.
-    let legacy = config_dir().join("snippets.json");
     if let Ok(s) = fs::read_to_string(&legacy) {
         let old: Snippets = serde_json::from_str(&s).unwrap_or_default();
         for (k, v) in old {
@@ -49,6 +71,9 @@ pub fn load_dictionary() -> Dictionary {
         if save_dictionary(&dict).is_ok() {
             let _ = fs::rename(&legacy, config_dir().join("snippets.json.bak"));
         }
+    }
+    if let Some(stamp) = file_stamp(&path) {
+        *CACHE.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some((stamp, dict.clone()));
     }
     dict
 }
@@ -65,7 +90,21 @@ pub fn load_snippets() -> Snippets {
 }
 
 pub fn load_commands() -> Commands {
-    load_json("commands.json")
+    static CACHE: OnceLock<Mutex<Option<(FileStamp, Commands)>>> = OnceLock::new();
+    let path = config_dir().join("commands.json");
+    if let Some(stamp) = file_stamp(&path) {
+        let guard = CACHE.get_or_init(|| Mutex::new(None)).lock().unwrap();
+        if let Some((cached_stamp, cmds)) = guard.as_ref() {
+            if *cached_stamp == stamp {
+                return cmds.clone();
+            }
+        }
+    }
+    let cmds: Commands = load_json("commands.json");
+    if let Some(stamp) = file_stamp(&path) {
+        *CACHE.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some((stamp, cmds.clone()));
+    }
+    cmds
 }
 
 impl Dictionary {

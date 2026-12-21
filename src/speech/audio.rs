@@ -132,13 +132,19 @@ impl Recording {
 
     /// Stops recording, closes the microphone and returns 16 kHz mono audio.
     pub fn stop(self) -> Vec<f32> {
+        self.stop_from(0)
+    }
+
+    /// Stops recording, closes the microphone and returns 16 kHz mono audio from 16 kHz sample `start` on.
+    pub fn stop_from(self, start: usize) -> Vec<f32> {
         self.stop_test.store(true, std::sync::atomic::Ordering::Relaxed);
         if let Some(stream) = self.stream {
             let _ = stream.pause();
             drop(stream);
         }
         let samples = std::mem::take(&mut *self.buffer.lock().unwrap());
-        resample(&samples, self.rate, SAMPLE_RATE as u32)
+        let from = (start as u64 * self.rate as u64 / SAMPLE_RATE as u64) as usize;
+        resample(&samples[from.min(samples.len())..], self.rate, SAMPLE_RATE as u32)
     }
 }
 
@@ -321,10 +327,18 @@ mod tests {
     }
 }
 
-/// Linear resampling; good enough for speech going into Whisper.
+/// Resampling to 16 kHz for Whisper; uses block averaging for exact integer ratios (e.g. 48 -> 16 kHz).
 fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
     if from == to || input.is_empty() {
         return input.to_vec();
+    }
+    if from > to && from % to == 0 {
+        let factor = (from / to) as usize;
+        let inv = 1.0 / factor as f32;
+        return input
+            .chunks_exact(factor)
+            .map(|c| c.iter().sum::<f32>() * inv)
+            .collect();
     }
     let ratio = from as f64 / to as f64;
     let len = (input.len() as f64 / ratio) as usize;

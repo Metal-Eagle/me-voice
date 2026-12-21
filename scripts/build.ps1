@@ -25,11 +25,32 @@ $includes = @("$($clangInclude.FullName)\include") + ($env:INCLUDE -split ';' | 
 $env:BINDGEN_EXTRA_CLANG_ARGS = ($includes | ForEach-Object { "`"-isystem$($_.TrimEnd('\') -replace '\\', '/')`"" }) -join ' '
 
 # whisper-rs-sys builds whisper.cpp with CMake's "Release" config, but the cmake crate
-# replaces CMake's release compiler flags with its own, which on MSVC drop /O2. The
-# result was an unoptimised speech engine: 5-7x slower transcription in release builds.
-# Setting the flags here makes the cmake crate keep them.
-$env:CMAKE_C_FLAGS_RELEASE = '/MD /O2 /Ob2 /DNDEBUG'
-$env:CMAKE_CXX_FLAGS_RELEASE = '/MD /O2 /Ob2 /DNDEBUG'
+# replaces CMake's release compiler flags with its own, which on MSVC drop /O2.
+# Building whisper.cpp with clang-cl + Ninja (when installed) and /fp:fast (with
+# -fno-finite-math-only as ggml requires) produces faster SIMD code than MSVC cl.exe.
+$ninjaDir = Join-Path $vs 'Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja'
+$clangCl = 'C:\Program Files\LLVM\bin\clang-cl.exe'
+if ((Test-Path $clangCl) -and (Test-Path (Join-Path $ninjaDir 'ninja.exe'))) {
+    $env:Path = "$ninjaDir;C:\Program Files\LLVM\bin;$env:Path"
+    $env:CMAKE_GENERATOR = 'Ninja'
+    $env:CMAKE_C_COMPILER = 'clang-cl'
+    $env:CMAKE_CXX_COMPILER = 'clang-cl'
+    $cFlags = '/MD /O2 /Ob2 /DNDEBUG /fp:fast -clang:-fno-finite-math-only'
+    $cxxFlags = '/MD /O2 /Ob2 /EHsc /DNDEBUG /fp:fast -clang:-fno-finite-math-only'
+    if (-not $Installer) {
+        # Tune for the local CPU (e.g. AVX-VNNI on modern Intel/AMD) for faster Q8_0 matmul.
+        $cFlags += ' -clang:-march=native'
+        $cxxFlags += ' -clang:-march=native'
+        $env:GGML_NATIVE = 'ON'
+    }
+    $env:CMAKE_C_FLAGS_RELEASE = $cFlags
+    $env:CMAKE_CXX_FLAGS_RELEASE = $cxxFlags
+    $env:CMAKE_C_FLAGS_RELWITHDEBINFO = $cFlags
+    $env:CMAKE_CXX_FLAGS_RELWITHDEBINFO = $cxxFlags
+} else {
+    $env:CMAKE_C_FLAGS_RELEASE = '/MD /O2 /Ob2 /DNDEBUG /fp:fast'
+    $env:CMAKE_CXX_FLAGS_RELEASE = '/MD /O2 /Ob2 /DNDEBUG /fp:fast'
+}
 
 # whisper.cpp is tuned to the build machine's CPU by default. An installer runs on other
 # computers: a GitHub build used AVX-512 and crashed with an illegal instruction on CPUs
@@ -52,6 +73,12 @@ foreach ($p in 'debug', 'release') {
     foreach ($d in "$p\examples", "$p\deps", "$p\build\examples", "$p\build\deps") {
         New-Item -ItemType Directory -Force (Join-Path $root "target\$d") | Out-Null
     }
+}
+# Switching CMake from Visual Studio to Ninja fails if an old cache still records CMAKE_GENERATOR_INSTANCE.
+if ($env:CMAKE_GENERATOR -eq 'Ninja') {
+    Get-ChildItem (Join-Path $root 'target\*\build\whisper-rs-sys-*\out\build') -Directory -ErrorAction SilentlyContinue |
+        Where-Object { Select-String -Path (Join-Path $_.FullName 'CMakeCache.txt') -Pattern 'CMAKE_GENERATOR_INSTANCE' -Quiet -ErrorAction SilentlyContinue } |
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 }
 if ($Test) { cargo test; exit $LASTEXITCODE }
 if ($Installer) { cargo clean --release -p whisper-rs-sys }

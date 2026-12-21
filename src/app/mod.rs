@@ -830,13 +830,12 @@ impl App {
         }
         self.partial_abort.store(true, std::sync::atomic::Ordering::Relaxed);
         log::write(&format!("live preview updated {} times", self.partial_count));
-        let samples = rec.stop();
-        self.clip_seconds = samples.len() as f32 / SAMPLE_RATE as f32;
+        self.clip_seconds = rec.seconds();
         // Only what came after the pieces already transcribed while you talked.
         let pieces = self.chunks.clone();
         let job = self.chunk_job.take();
         let has_pieces = job.is_some() || !pieces.lock().unwrap().is_empty();
-        let tail = samples[self.chunk_start.min(samples.len())..].to_vec();
+        let tail = rec.stop_from(self.chunk_start);
         // Quiet parts are cut before transcribing: faster, and no made-up words from silence.
         let tail = if self.active.trim_silence { audio::trim_silence(&tail, self.active.silence_level) } else { tail };
         if self.active.sounds {
