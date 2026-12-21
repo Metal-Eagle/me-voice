@@ -107,10 +107,14 @@ fn paste(enigo: &mut Enigo, text: &str, press_enter: bool) -> Result<()> {
     let mut clipboard = Clipboard::new()?;
     let previous = clipboard.get_text().ok();
     clipboard.set_text(text)?;
-    // Let the clipboard change settle before the app is asked to read it.
-    sleep(Duration::from_millis(40));
+    // On Windows SetClipboardData is synchronous; a short settle is enough before Ctrl+V.
+    let settle = if cfg!(target_os = "windows") { Duration::from_millis(10) } else { Duration::from_millis(40) };
+    sleep(settle);
 
+    #[cfg(target_os = "macos")]
     shortcut('v').map_err(|e| anyhow!("pasting: {e}"))?;
+    #[cfg(not(target_os = "macos"))]
+    shortcut_with(enigo, 'v').map_err(|e| anyhow!("pasting: {e}"))?;
     if press_enter {
         // Give the app a moment to insert the text before sending it.
         sleep(Duration::from_millis(150));
@@ -125,6 +129,16 @@ fn paste(enigo: &mut Enigo, text: &str, press_enter: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn shortcut_with(enigo: &mut Enigo, letter: char) -> Result<(), String> {
+    let keys = (|| {
+        enigo.key(Key::Control, Press)?;
+        enigo.key(Key::Unicode(letter), Click)?;
+        enigo.key(Key::Control, Release)
+    })();
+    keys.map_err(|e| e.to_string())
 }
 
 /// Presses Ctrl+`letter` (Cmd+`letter` on macOS), e.g. 'v' to paste.

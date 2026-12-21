@@ -38,11 +38,17 @@ pub fn start(microphone: Option<&str>) -> Result<Recording> {
         return start_test_recording(&path);
     }
     let host = cpal::default_host();
+    // Check the default device first: when the user's chosen microphone is already the default,
+    // this avoids enumerating every audio endpoint on the system on every shortcut press.
+    let default_dev = host.default_input_device();
     let chosen = microphone.and_then(|wanted| {
+        if default_dev.as_ref().and_then(device_name).as_deref() == Some(wanted) {
+            return None;
+        }
         host.input_devices().ok()?.find(|d| device_name(d).as_deref() == Some(wanted))
     });
     let device = chosen
-        .or_else(|| host.default_input_device())
+        .or(default_dev)
         .ok_or_else(|| anyhow!("no microphone found"))?;
     let supported = device.default_input_config()?;
     let input_rate = supported.sample_rate();
@@ -191,13 +197,16 @@ impl Recording {
     }
 
     /// Stops recording, closes the microphone and returns 16 kHz mono audio from 16 kHz sample `start` on.
+    /// The OS audio stream is torn down on a background thread so transcription can begin immediately.
     pub fn stop_from(self, start: usize) -> Vec<f32> {
         self.stop_test.store(true, std::sync::atomic::Ordering::Relaxed);
-        if let Some(stream) = self.stream {
-            let _ = stream.pause();
-            drop(stream);
-        }
         let samples = std::mem::take(&mut *self.buffer.lock().unwrap());
+        if let Some(stream) = self.stream {
+            std::thread::spawn(move || {
+                let _ = stream.pause();
+                drop(stream);
+            });
+        }
         let from = (start as u64 * self.rate as u64 / SAMPLE_RATE as u64) as usize;
         resample(&samples[from.min(samples.len())..], self.rate, SAMPLE_RATE as u32)
     }

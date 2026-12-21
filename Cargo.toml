@@ -1,8 +1,13 @@
 [package]
 name = "me-voice"
-version = "2.5.0"
+version = "2.6.0"
 edition = "2024"
 license = "MIT"
+
+[features]
+default = []
+# GPU acceleration on Windows/Linux via Vulkan (requires VULKAN_SDK at build time).
+vulkan = ["whisper-rs/vulkan"]
 
 [dependencies]
 ab_glyph = "0.2.32"

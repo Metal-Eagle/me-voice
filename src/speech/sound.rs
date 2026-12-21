@@ -27,9 +27,9 @@ pub fn play(beep: Beep) {
     });
 }
 
-/// Silence before the beep: USB/dock/Bluetooth outputs often drop the first ~100 ms
-/// while they wake up, which swallowed the whole beep.
-const LEAD_IN: f32 = 0.15;
+/// Silence before a beep (short so F5 feedback feels instant) or speech (longer so USB/BT wakes up).
+const BEEP_LEAD_IN: f32 = 0.05;
+const SPEECH_LEAD_IN: f32 = 0.12;
 const VOLUME: f32 = 0.30;
 
 /// One note: pitch at the start and end (Hz), length (s), and how much of the 2nd
@@ -53,7 +53,7 @@ fn notes(beep: Beep) -> &'static [Note] {
 
 fn play_blocking(beep: Beep) -> anyhow::Result<()> {
     play_generated(false, move |rate| {
-    let lead = (LEAD_IN * rate) as usize;
+    let lead = (BEEP_LEAD_IN * rate) as usize;
     let list = notes(beep);
     let total = lead + list.iter().map(|n| (n.length * rate) as usize).sum::<usize>();
 
@@ -83,7 +83,7 @@ fn play_blocking(beep: Beep) -> anyhow::Result<()> {
 pub fn play_samples_blocking(samples: &[f32], from_rate: u32) -> anyhow::Result<()> {
     let samples: Arc<[f32]> = samples.into();
     play_generated(true, move |rate| {
-        let lead = (LEAD_IN * rate) as usize;
+        let lead = (SPEECH_LEAD_IN * rate) as usize;
         let step = from_rate as f32 / rate;
         let total = lead + (samples.len() as f32 / step) as usize;
         let sample = move |i: usize| -> f32 {

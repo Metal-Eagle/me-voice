@@ -85,9 +85,16 @@ if ($env:CMAKE_GENERATOR -eq 'Ninja') {
         Where-Object { Select-String -Path (Join-Path $_.FullName 'CMakeCache.txt') -Pattern 'CMAKE_GENERATOR_INSTANCE' -Quiet -ErrorAction SilentlyContinue } |
         Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 }
-if ($Test) { cargo test; exit $LASTEXITCODE }
+$cargoFeatures = @()
+if ($env:VULKAN_SDK -and (Test-Path (Join-Path $env:VULKAN_SDK 'Lib\vulkan-1.lib'))) {
+    $cargoFeatures = @('--features', 'vulkan')
+    # Delay-load vulkan-1.dll so the binary still runs (falling back to CPU) on PCs without Vulkan drivers.
+    $delayFlags = '-C link-arg=/DELAYLOAD:vulkan-1.dll -C link-arg=delayimp.lib'
+    $env:RUSTFLAGS = if ($env:RUSTFLAGS) { "$env:RUSTFLAGS $delayFlags" } else { $delayFlags }
+}
+if ($Test) { cargo test @cargoFeatures; exit $LASTEXITCODE }
 if ($Installer) { cargo clean --release -p whisper-rs-sys }
-if ($Release -or $Installer) { cargo build --release } else { cargo build }
+if ($Release -or $Installer) { cargo build --release @cargoFeatures } else { cargo build @cargoFeatures }
 if ($LASTEXITCODE -ne 0 -or -not $Installer) { exit $LASTEXITCODE }
 
 # Installer: needs Inno Setup (winget install --id JRSoftware.InnoSetup -e).

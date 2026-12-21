@@ -6,6 +6,8 @@
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -60,13 +62,34 @@ struct ModelList {
     models: Vec<Model>,
 }
 
+type FileStamp = (PathBuf, Option<(SystemTime, u64)>);
+
+fn custom_stamp(path: &Path) -> FileStamp {
+    let meta = fs::metadata(path).ok().and_then(|m| Some((m.modified().ok()?, m.len())));
+    (path.to_path_buf(), meta)
+}
+
 pub fn list() -> Vec<Model> {
-    let custom = fs::read_to_string(config_dir().join("models.json")).ok();
+    static CACHE: OnceLock<Mutex<Option<(FileStamp, Vec<Model>)>>> = OnceLock::new();
+    let path = config_dir().join("models.json");
+    let stamp = custom_stamp(&path);
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    {
+        let guard = cache.lock().unwrap();
+        if let Some((cached_stamp, models)) = guard.as_ref() {
+            if *cached_stamp == stamp {
+                return models.clone();
+            }
+        }
+    }
+    let custom = stamp.1.as_ref().and_then(|_| fs::read_to_string(&path).ok());
     let parsed = custom
         .as_deref()
         .and_then(|s| serde_json::from_str::<ModelList>(s).ok())
         .or_else(|| serde_json::from_str::<ModelList>(BUILT_IN).ok());
-    parsed.map(|l| l.models).unwrap_or_default()
+    let models = parsed.map(|l| l.models).unwrap_or_default();
+    *cache.lock().unwrap() = Some((stamp, models.clone()));
+    models
 }
 
 pub fn find(id: &str) -> Option<Model> {

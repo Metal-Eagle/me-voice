@@ -10,6 +10,7 @@
 
 use std::num::NonZeroU32;
 use std::rc::Rc;
+use std::sync::OnceLock;
 
 use ab_glyph::{point, Font, FontArc, PxScale, ScaleFont};
 use softbuffer::{Context, Surface};
@@ -68,6 +69,9 @@ pub enum Phase {
 pub struct Overlay {
     window: Rc<Window>,
     surface: Surface<Rc<Window>, Rc<Window>>,
+    surface_size: (u32, u32),
+    pixels: Vec<u32>,
+    visible: bool,
     font: FontArc,
     label_font: FontArc,
     frame: (Phase, Vec<f32>, String),
@@ -103,24 +107,18 @@ impl Overlay {
         let window = Rc::new(builder.build(target).map_err(|e| crate::app::log::write(&format!("pill window: {e}"))).ok()?);
         let _ = window.set_ignore_cursor_events(true);
         prepare_window(&window);
-
-        // Top centre of the screen the window landed on.
-        if let Some(monitor) = window.current_monitor().or_else(|| target.primary_monitor()) {
-            let scale = monitor.scale_factor();
-            let size = window.outer_size();
-            let x = monitor.position().x + (monitor.size().width as i32 - size.width as i32) / 2;
-            let y = monitor.position().y + (TOP_MARGIN * scale) as i32;
-            window.set_outer_position(PhysicalPosition::new(x, y));
-        }
+        position_window(&window, target);
 
         let context = Context::new(window.clone()).map_err(|e| crate::app::log::write(&format!("pill drawing: {e}"))).ok()?;
         let surface = Surface::new(&context, window.clone()).map_err(|e| crate::app::log::write(&format!("pill surface: {e}"))).ok()?;
-        let font = load_font("segoeui.ttf")?;
-        let label_font = load_font("seguisb.ttf").unwrap_or_else(|| font.clone());
+        let (font, label_font) = cached_fonts()?;
         window.set_visible(true);
         Some(Self {
             window,
             surface,
+            surface_size: (0, 0),
+            pixels: Vec::new(),
+            visible: true,
             font,
             label_font,
             frame: (Phase::Listening, Vec::new(), String::new()),
@@ -131,6 +129,22 @@ impl Overlay {
             chosen: None,
             new_thread: false,
         })
+    }
+
+    pub fn show<T>(&mut self, target: &EventLoopWindowTarget<T>) {
+        if !self.visible {
+            self.opened = std::time::Instant::now();
+            position_window(&self.window, target);
+            self.window.set_visible(true);
+            self.visible = true;
+        }
+    }
+
+    pub fn hide(&mut self) {
+        if self.visible {
+            self.window.set_visible(false);
+            self.visible = false;
+        }
     }
 
     pub fn window_id(&self) -> tao::window::WindowId {
@@ -173,18 +187,28 @@ impl Overlay {
     }
 
     fn draw(&mut self, phase: Phase, levels: &[f32], text: &str) {
+        if !self.visible {
+            return;
+        }
         let size = self.window.inner_size();
         let (Some(nw), Some(nh)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else {
             crate::app::log::write(&format!("pill: zero size {size:?}"));
             return;
         };
-        if let Err(e) = self.surface.resize(nw, nh) {
-            crate::app::log::write(&format!("pill resize: {e}"));
-            return;
+        if self.surface_size != (size.width, size.height) {
+            if let Err(e) = self.surface.resize(nw, nh) {
+                crate::app::log::write(&format!("pill resize: {e}"));
+                return;
+            }
+            self.surface_size = (size.width, size.height);
         }
         let (w, h) = (size.width as usize, size.height as usize);
         let scale = self.window.scale_factor();
-        let mut canvas = Canvas { pixels: vec![pack(BACKGROUND); w * h], w, h };
+        let bg = pack(BACKGROUND);
+        let mut pixels = std::mem::take(&mut self.pixels);
+        pixels.resize(w * h, bg);
+        pixels.fill(bg);
+        let mut canvas = Canvas { pixels, w, h };
 
         let x0 = PAD_X * scale;
         let x1 = w as f64 - PAD_X * scale;
@@ -286,11 +310,13 @@ impl Overlay {
         let mut buffer = match self.surface.buffer_mut() {
             Ok(b) => b,
             Err(e) => {
+                self.pixels = canvas.pixels;
                 crate::app::log::write(&format!("pill buffer: {e}"));
                 return;
             }
         };
         buffer.copy_from_slice(&canvas.pixels);
+        self.pixels = canvas.pixels;
         if let Err(e) = buffer.present() {
             crate::app::log::write(&format!("pill present: {e}"));
         }
@@ -511,6 +537,29 @@ impl Canvas {
         }
         left + (total.min(max)) as f64
     }
+}
+
+/// Centres the pill at the top of the current monitor.
+fn position_window<T>(window: &Window, target: &EventLoopWindowTarget<T>) {
+    if let Some(monitor) = window.current_monitor().or_else(|| target.primary_monitor()) {
+        let scale = monitor.scale_factor();
+        let size = window.outer_size();
+        let x = monitor.position().x + (monitor.size().width as i32 - size.width as i32) / 2;
+        let y = monitor.position().y + (TOP_MARGIN * scale) as i32;
+        window.set_outer_position(PhysicalPosition::new(x, y));
+    }
+}
+
+/// Loads Segoe UI once and reuses the parsed fonts across dictations.
+fn cached_fonts() -> Option<(FontArc, FontArc)> {
+    static FONTS: OnceLock<Option<(FontArc, FontArc)>> = OnceLock::new();
+    FONTS
+        .get_or_init(|| {
+            let font = load_font("segoeui.ttf")?;
+            let label = load_font("seguisb.ttf").unwrap_or_else(|| font.clone());
+            Some((font, label))
+        })
+        .clone()
 }
 
 /// Segoe UI from the Windows fonts folder, or the bundled font elsewhere.

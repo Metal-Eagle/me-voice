@@ -17,8 +17,10 @@ pub const SAMPLE_RATE: usize = 16_000;
 /// whisper.cpp encodes 30 s of audio into 1500 frames, i.e. 50 frames per second.
 const FRAMES_PER_SECOND: f32 = 50.0;
 const FULL_AUDIO_CTX: i32 = 1500;
-/// Extra frames on top of the clip length (~0.48 s), so words at the very end aren't cut off.
-const AUDIO_CTX_MARGIN: i32 = 24;
+/// Extra frames on top of the clip length (~0.24 s, plus 8-frame AVX2 lane rounding),
+/// so words at the very end aren't cut off without overshooting into large quadratic
+/// self-attention padding.
+const AUDIO_CTX_MARGIN: i32 = 12;
 /// Larger safety margin (~2.5 s) and minimum window (~7.7 s) for standard (non-ACFT) Whisper models
 /// so they skip encoding 20+ seconds of trailing silence without hurting accuracy.
 const NON_ACFT_AUDIO_CTX_MARGIN: i32 = 128;
@@ -126,6 +128,9 @@ impl Transcriber {
 
 fn load_whisper(model_path: &Path) -> Result<WhisperContext> {
     let mut ctx_params = WhisperContextParameters::default();
+    // Use GPU automatically when built with a GPU backend (Metal on macOS, Vulkan on Windows);
+    // ME_VOICE_GPU=0 forces CPU (testing).
+    ctx_params.use_gpu(env_flag("ME_VOICE_GPU", true));
     // Flash attention: measured slower on CPU (1.53 s vs 1.27 s for 20 s of speech), so off.
     // ME_VOICE_FLASH=1 turns it on (testing; may help on GPU builds).
     ctx_params.flash_attn(env_flag("ME_VOICE_FLASH", false));
@@ -225,10 +230,12 @@ fn parakeet_text(model: &mut ParakeetModel, samples: &[f32]) -> Result<String> {
     Ok(result.text)
 }
 
-/// Number of encoder frames for an ACFT clip of `n_samples`, capped at the full 30 s window.
+/// Number of encoder frames for an ACFT clip of `n_samples`, rounded up to an 8-frame
+/// AVX2-friendly multiple and capped at the full 30 s window.
 pub fn audio_ctx_for(n_samples: usize) -> i32 {
     let seconds = n_samples as f32 / SAMPLE_RATE as f32;
-    ((seconds * FRAMES_PER_SECOND).ceil() as i32 + AUDIO_CTX_MARGIN).min(FULL_AUDIO_CTX)
+    let raw = (seconds * FRAMES_PER_SECOND).ceil() as i32 + AUDIO_CTX_MARGIN;
+    (((raw + 7) / 8) * 8).min(FULL_AUDIO_CTX)
 }
 
 /// Safe shortened encoder window for standard (non-ACFT) Whisper models such as large-v3-turbo:
@@ -343,6 +350,13 @@ mod tests {
         assert_eq!(auto_threads(32), 8);
         assert_eq!(auto_threads_for(16, Some(8)), 8);
         assert_eq!(auto_threads_for(16, Some(16)), 10);
+    }
+
+    #[test]
+    fn acft_audio_ctx_is_simd_aligned() {
+        assert_eq!(audio_ctx_for(SAMPLE_RATE * 1), 64);
+        assert_eq!(audio_ctx_for(SAMPLE_RATE * 6), 312);
+        assert_eq!(audio_ctx_for(SAMPLE_RATE * 30), FULL_AUDIO_CTX);
     }
 
     #[test]

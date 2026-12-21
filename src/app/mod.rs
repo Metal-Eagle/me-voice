@@ -57,13 +57,14 @@ const PARTIAL_EVERY_SECONDS_LOW_POWER: f32 = 1.0;
 const PARTIAL_WINDOW_SECONDS: usize = 10;
 const PARTIAL_WINDOW_SECONDS_LOW_POWER: usize = 5;
 /// Transcribe-while-talking: a pause this long ends a piece...
-const CHUNK_PAUSE: Duration = Duration::from_millis(600);
+const CHUNK_PAUSE: Duration = Duration::from_millis(450);
 /// ...or a shorter breath pause once unchunked audio grows long, so long continuous
 /// speech doesn't leave 20+ s of audio waiting after you stop.
-const CHUNK_PAUSE_MEDIUM: Duration = Duration::from_millis(280);
+const CHUNK_PAUSE_MEDIUM: Duration = Duration::from_millis(260);
 const CHUNK_PAUSE_SHORT: Duration = Duration::from_millis(140);
-/// ...when the piece holds at least this many seconds of audio.
-const CHUNK_MIN_SECONDS: usize = 3;
+/// ...when the piece holds at least this much audio (short sentences included so auto-stop
+/// and brief pauses finish transcribing before you even stop talking).
+const CHUNK_MIN_MS: usize = 1200;
 const CHUNK_MEDIUM_SECONDS: usize = 8;
 const CHUNK_LONG_SECONDS: usize = 14;
 /// Force a split at the quietest dip in the last 3 s if someone speaks non-stop this long.
@@ -431,6 +432,10 @@ impl App {
         app.register_hotkey();
         if !models::find(&app.settings.model_id).is_some_and(|m| m.is_downloaded()) {
             open_settings();
+        } else if app.settings.unload_after_minutes != 0 {
+            // Warm up the speech model in the background at launch so the very first dictation
+            // starts instantly with zero model-load wait.
+            app.preload_models();
         }
         #[cfg(windows)]
         if !crate::settings::is_dev() {
@@ -937,7 +942,7 @@ impl App {
         let State::Recording { rec, .. } = &self.state else { return };
         let level = self.active.silence_level;
         let end = (rec.seconds() * SAMPLE_RATE as f32) as usize;
-        if end < self.chunk_start + SAMPLE_RATE * CHUNK_MIN_SECONDS {
+        if end < self.chunk_start + SAMPLE_RATE * CHUNK_MIN_MS / 1000 {
             return;
         }
         let unchunked = end - self.chunk_start;
@@ -1298,12 +1303,16 @@ impl App {
             }
             State::Idle if showing_result => (Phase::Done, vec![0.0; overlay::BARS]),
             State::Idle => {
-                self.overlay = None;
+                if let Some(o) = self.overlay.as_mut() {
+                    o.hide();
+                }
                 self.show_result_until = None;
                 return;
             }
         };
-        if self.overlay.is_none() {
+        if let Some(o) = self.overlay.as_mut() {
+            o.show(target);
+        } else {
             self.overlay = Overlay::open(target);
         }
         let badge = self.active_profile.clone();
@@ -1382,16 +1391,8 @@ impl App {
         let total = (seconds * SAMPLE_RATE as f32) as usize;
         let from = self.chunk_start.max(total.saturating_sub(SAMPLE_RATE * window));
         let samples = rec.snapshot_from(from);
-        let samples = if self.active.trim_silence {
-            audio::trim_silence(&samples, self.active.silence_level)
-        } else {
-            samples
-        };
-        // Just after a piece was cut off it's only silence: nothing new to show (and
-        // Whisper would make up words).
-        if samples.len() < SAMPLE_RATE * MIN_CLIP.as_millis() as usize / 1000
-            || !audio::has_sound(&samples, SAMPLE_RATE as u32)
-        {
+        let min_clip = SAMPLE_RATE * MIN_CLIP.as_millis() as usize / 1000;
+        if samples.len() < min_clip {
             return;
         }
         self.partial_running = true;
@@ -1404,6 +1405,17 @@ impl App {
         let transcriber = self.transcriber.clone();
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
+            let samples = if settings.trim_silence {
+                audio::trim_silence(&samples, settings.silence_level)
+            } else {
+                samples
+            };
+            // Just after a piece was cut off it's only silence: nothing new to show (and
+            // Whisper would make up words).
+            if samples.len() < min_clip || !audio::has_sound(&samples, SAMPLE_RATE as u32) {
+                let _ = proxy.send_event(UserEvent::Partial { recording, text: String::new(), took: Duration::ZERO });
+                return;
+            }
             power::set_priority(power::Priority::AboveNormal);
             let started = Instant::now();
             let text = match transcribe(&settings, &transcriber, &samples, true, Some(abort.clone())) {

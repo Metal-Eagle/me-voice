@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.6.0 - 2026-12-21
+
+- Faster: your speech model is loaded when me-voice starts, so the first dictation no longer waits for it (about 0.3 s saved with Multilingual 244).
+- Faster: the FUTO models only process the audio you actually recorded, plus a small margin, so a short dictation is about 10–15% quicker.
+- Faster: the overlay appears instantly. Its window and fonts are kept instead of being rebuilt on every press.
+- Faster: the start beep, stopping the microphone and pasting take less time, and short sentences are transcribed during a pause instead of after you stop.
+- Fixed the Windows build on GitHub (clang-cl).
+
 ## 2.5.0 - 2026-12-21
 
 - Faster: speech recognition is much quicker. Whisper large-v3-turbo transcribes a short dictation about 3–4× faster (6–9 s down to about 2 s), the FUTO models 15–35% faster, and the first dictation after start no longer waits for extra memory to be set up.
