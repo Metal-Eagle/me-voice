@@ -36,9 +36,12 @@ if ((Test-Path $clangCl) -and (Test-Path (Join-Path $ninjaDir 'ninja.exe'))) {
     $env:CMAKE_C_COMPILER = 'clang-cl'
     $env:CMAKE_CXX_COMPILER = 'clang-cl'
     $cFlags = '/MD /O2 /Ob2 /DNDEBUG /fp:fast -clang:-O3 -clang:-fno-finite-math-only'
-    $cxxFlags = '/MD /O2 /Ob2 /EHsc /DNDEBUG /fp:fast -clang:-O3 -clang:-fno-finite-math-only'
+    # A newer MSVC STL can require a newer Clang than the installed LLVM (GitHub runners:
+    # VS 18 STL wants Clang 22, LLVM is 20) and stops with STL1000; allow the mismatch.
+    $cxxFlags = '/MD /O2 /Ob2 /EHsc /DNDEBUG /fp:fast -clang:-O3 -clang:-fno-finite-math-only /D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH'
     $env:GGML_LLAMAFILE = 'ON'
-    if (-not $Installer) {
+    # Not on CI: clang-cl with -march=native fails on runners with AVX-512 BF16 (ggml.c).
+    if (-not $Installer -and -not $env:CI) {
         # Tune for the local CPU (e.g. AVX-VNNI on modern Intel/AMD) for faster Q8_0 matmul.
         $cFlags += ' -clang:-march=native'
         $cxxFlags += ' -clang:-march=native'
