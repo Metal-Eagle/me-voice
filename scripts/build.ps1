@@ -82,7 +82,11 @@ foreach ($p in 'debug', 'release') {
 # Switching CMake from Visual Studio to Ninja fails if an old cache still records CMAKE_GENERATOR_INSTANCE.
 if ($env:CMAKE_GENERATOR -eq 'Ninja') {
     Get-ChildItem (Join-Path $root 'target\*\build\whisper-rs-sys-*\out\build') -Directory -ErrorAction SilentlyContinue |
-        Where-Object { Select-String -Path (Join-Path $_.FullName 'CMakeCache.txt') -Pattern 'CMAKE_GENERATOR_INSTANCE' -Quiet -ErrorAction SilentlyContinue } |
+        Where-Object {
+            # An interrupted build can leave this folder without a cache; skip it instead of failing.
+            $cache = Join-Path $_.FullName 'CMakeCache.txt'
+            (Test-Path $cache) -and (Select-String -Path $cache -Pattern 'CMAKE_GENERATOR_INSTANCE' -Quiet)
+        } |
         Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 }
 $cargoFeatures = @()
