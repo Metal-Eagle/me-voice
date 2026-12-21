@@ -45,28 +45,39 @@ pub fn start(microphone: Option<&str>) -> Result<Recording> {
         .or_else(|| host.default_input_device())
         .ok_or_else(|| anyhow!("no microphone found"))?;
     let supported = device.default_input_config()?;
-    let rate = supported.sample_rate();
+    let input_rate = supported.sample_rate();
     let channels = supported.channels() as usize;
     let config = supported.config();
-    let buffer = Arc::new(Mutex::new(Vec::with_capacity(rate as usize * 30)));
+    // Exact integer multiples of 16 kHz (48 kHz, 32 kHz, 16 kHz — nearly all microphones)
+    // are downsampled inline in the callback, cutting RAM 3x and making snapshots zero-resample.
+    let target = SAMPLE_RATE as u32;
+    let decimate = if input_rate >= target && input_rate % target == 0 {
+        (input_rate / target) as usize
+    } else {
+        1
+    };
+    let stored_rate = if decimate > 1 { target } else { input_rate };
+    let buffer = Arc::new(Mutex::new(Vec::with_capacity(stored_rate as usize * 30)));
     let on_error = |e: cpal::Error| eprintln!("audio error: {e}");
 
     let stream = match supported.sample_format() {
         SampleFormat::F32 => {
             let buf = buffer.clone();
+            let mut dec = Decimator::new(decimate);
             device.build_input_stream(
                 config,
-                move |data: &[f32], _: &InputCallbackInfo| push_mono(&buf, data, channels, |s| s),
+                move |data: &[f32], _: &InputCallbackInfo| push_mono(&buf, &mut dec, data, channels, |s| s),
                 on_error,
                 None,
             )?
         }
         SampleFormat::I16 => {
             let buf = buffer.clone();
+            let mut dec = Decimator::new(decimate);
             device.build_input_stream(
                 config,
                 move |data: &[i16], _: &InputCallbackInfo| {
-                    push_mono(&buf, data, channels, |s| s as f32 / i16::MAX as f32)
+                    push_mono(&buf, &mut dec, data, channels, |s| s as f32 / i16::MAX as f32)
                 },
                 on_error,
                 None,
@@ -74,10 +85,11 @@ pub fn start(microphone: Option<&str>) -> Result<Recording> {
         }
         SampleFormat::I32 => {
             let buf = buffer.clone();
+            let mut dec = Decimator::new(decimate);
             device.build_input_stream(
                 config,
                 move |data: &[i32], _: &InputCallbackInfo| {
-                    push_mono(&buf, data, channels, |s| s as f32 / i32::MAX as f32)
+                    push_mono(&buf, &mut dec, data, channels, |s| s as f32 / i32::MAX as f32)
                 },
                 on_error,
                 None,
@@ -86,14 +98,57 @@ pub fn start(microphone: Option<&str>) -> Result<Recording> {
         other => return Err(anyhow!("unsupported microphone sample format {other:?}")),
     };
     stream.play()?;
-    Ok(Recording { stream: Some(stream), buffer, rate, stop_test: Arc::new(std::sync::atomic::AtomicBool::new(false)) })
+    Ok(Recording {
+        stream: Some(stream),
+        buffer,
+        rate: stored_rate,
+        stop_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    })
 }
 
-fn push_mono<T: Copy>(buf: &Mutex<Vec<f32>>, data: &[T], channels: usize, to_f32: impl Fn(T) -> f32) {
+/// Streaming integer-factor boxcar decimator (e.g. 48 kHz -> 16 kHz averages 3 samples).
+struct Decimator {
+    factor: usize,
+    inv: f32,
+    acc: f32,
+    count: usize,
+}
+
+impl Decimator {
+    fn new(factor: usize) -> Self {
+        let factor = factor.max(1);
+        Self { factor, inv: 1.0 / factor as f32, acc: 0.0, count: 0 }
+    }
+
+    #[inline]
+    fn push(&mut self, sample: f32, out: &mut Vec<f32>) {
+        if self.factor == 1 {
+            out.push(sample);
+            return;
+        }
+        self.acc += sample;
+        self.count += 1;
+        if self.count == self.factor {
+            out.push(self.acc * self.inv);
+            self.acc = 0.0;
+            self.count = 0;
+        }
+    }
+}
+
+fn push_mono<T: Copy>(
+    buf: &Mutex<Vec<f32>>,
+    dec: &mut Decimator,
+    data: &[T],
+    channels: usize,
+    to_f32: impl Fn(T) -> f32,
+) {
     let mut buf = buf.lock().unwrap();
-    for frame in data.chunks(channels.max(1)) {
+    let ch = channels.max(1);
+    let inv_ch = 1.0 / ch as f32;
+    for frame in data.chunks(ch) {
         let sum: f32 = frame.iter().map(|&s| to_f32(s)).sum();
-        buf.push(sum / frame.len() as f32);
+        dec.push(sum * inv_ch, &mut buf);
     }
 }
 
@@ -258,6 +313,28 @@ pub fn trim_silence(samples: &[f32], level: f32) -> Vec<f32> {
         .collect()
 }
 
+/// Finds the quietest 40 ms split point within the last `search_tail` samples of 16 kHz audio.
+/// Used as a last-resort chunk boundary during long continuous speech without pauses.
+pub fn quietest_split(samples: &[f32], search_tail: usize) -> usize {
+    let win = (SAMPLE_RATE * 40 / 1000).max(1);
+    if samples.len() <= win {
+        return samples.len();
+    }
+    let start = samples.len().saturating_sub(search_tail.max(win));
+    let mut best_pos = samples.len();
+    let mut best_energy = f32::MAX;
+    let mut pos = start;
+    while pos + win <= samples.len() {
+        let energy: f32 = samples[pos..pos + win].iter().map(|s| s * s).sum();
+        if energy < best_energy {
+            best_energy = energy;
+            best_pos = pos + win / 2;
+        }
+        pos += win / 2;
+    }
+    best_pos
+}
+
 /// Runs of `true` as `(start, end)` frame indices, end exclusive.
 fn speech_runs(speech: &[bool]) -> Vec<(usize, usize)> {
     let mut runs: Vec<(usize, usize)> = Vec::new();
@@ -324,6 +401,29 @@ mod tests {
         let quiet = silent_for(&input, RATE as u32, DEFAULT_SILENCE_LEVEL).unwrap().as_secs_f32();
         assert!((quiet - 1.0).abs() < 0.03, "got {quiet} s");
         assert!(silent_for(&part(1.0, false), RATE as u32, DEFAULT_SILENCE_LEVEL).is_none());
+    }
+
+    #[test]
+    fn decimator_matches_integer_resample() {
+        let input: Vec<f32> = (0..480).map(|i| (i as f32 * 0.1).sin()).collect();
+        let mut dec = Decimator::new(3);
+        let mut out = Vec::new();
+        for &s in &input {
+            dec.push(s, &mut out);
+        }
+        let expected = resample(&input, 48_000, 16_000);
+        assert_eq!(out.len(), expected.len());
+        for (a, b) in out.iter().zip(expected.iter()) {
+            assert!((a - b).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn quietest_split_finds_silence_dip() {
+        let input = join(&[part(2.0, true), part(0.1, false), part(0.9, true)]);
+        let cut = quietest_split(&input, RATE * 2);
+        let sec = cut as f32 / RATE as f32;
+        assert!((sec - 2.05).abs() < 0.06, "got {sec} s");
     }
 }
 

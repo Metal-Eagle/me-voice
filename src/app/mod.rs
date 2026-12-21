@@ -58,8 +58,16 @@ const PARTIAL_WINDOW_SECONDS: usize = 10;
 const PARTIAL_WINDOW_SECONDS_LOW_POWER: usize = 5;
 /// Transcribe-while-talking: a pause this long ends a piece...
 const CHUNK_PAUSE: Duration = Duration::from_millis(600);
+/// ...or a shorter breath pause once unchunked audio grows long, so long continuous
+/// speech doesn't leave 20+ s of audio waiting after you stop.
+const CHUNK_PAUSE_MEDIUM: Duration = Duration::from_millis(280);
+const CHUNK_PAUSE_SHORT: Duration = Duration::from_millis(140);
 /// ...when the piece holds at least this many seconds of audio.
 const CHUNK_MIN_SECONDS: usize = 3;
+const CHUNK_MEDIUM_SECONDS: usize = 8;
+const CHUNK_LONG_SECONDS: usize = 14;
+/// Force a split at the quietest dip in the last 3 s if someone speaks non-stop this long.
+const CHUNK_MAX_SECONDS: usize = 18;
 /// Characters of the text before a piece given to Whisper as a prompt, for continuity.
 const CHUNK_PROMPT_CHARS: usize = 200;
 /// How long the final text stays in the pill after pasting.
@@ -906,7 +914,8 @@ impl App {
         let settings = self.active.clone();
         let transcriber = self.transcriber.clone();
         std::thread::spawn(move || {
-            let wanted: Vec<_> = [pick_model(&settings, true), pick_model(&settings, false)].into_iter().flatten().collect();
+            // Load the main model first so short dictations never wait behind the preview model.
+            let wanted: Vec<_> = [pick_model(&settings, false), pick_model(&settings, true)].into_iter().flatten().collect();
             for m in wanted {
                 if let Err(e) = transcriber.lock().unwrap().preload(&m.path(), m.engine) {
                     log::write(&format!("preload: {e}"));
@@ -915,8 +924,9 @@ impl App {
         });
     }
 
-    /// Transcribe-while-talking: at a pause, send the finished piece to the main model in
-    /// the background. One piece at a time, so each can use the one before as a prompt.
+    /// Transcribe-while-talking: at a pause (or a natural dip during long continuous speech),
+    /// send the finished piece to the main model in the background. One piece at a time, so
+    /// each can use the one before as a prompt.
     fn maybe_start_chunk(&mut self) {
         if !self.active.transcribe_while_talking || self.command_mode {
             return;
@@ -926,20 +936,41 @@ impl App {
         }
         let State::Recording { rec, .. } = &self.state else { return };
         let level = self.active.silence_level;
-        if !rec.silent_for(level).is_some_and(|q| q >= CHUNK_PAUSE) {
-            return;
-        }
         let end = (rec.seconds() * SAMPLE_RATE as f32) as usize;
         if end < self.chunk_start + SAMPLE_RATE * CHUNK_MIN_SECONDS {
             return;
         }
-        let piece = rec.snapshot_from(self.chunk_start);
-        let piece_end = self.chunk_start + piece.len();
-        let piece = if self.active.trim_silence { audio::trim_silence(&piece, level) } else { piece };
+        let unchunked = end - self.chunk_start;
+        let needed_pause = if unchunked >= SAMPLE_RATE * CHUNK_LONG_SECONDS {
+            CHUNK_PAUSE_SHORT
+        } else if unchunked >= SAMPLE_RATE * CHUNK_MEDIUM_SECONDS {
+            CHUNK_PAUSE_MEDIUM
+        } else {
+            CHUNK_PAUSE
+        };
+        let has_pause = rec.silent_for(level).is_some_and(|q| q >= needed_pause);
+        let force_split = unchunked >= SAMPLE_RATE * CHUNK_MAX_SECONDS;
+        if !has_pause && !force_split {
+            return;
+        }
+        let raw_piece = rec.snapshot_from(self.chunk_start);
+        let cut = if !has_pause && force_split {
+            audio::quietest_split(&raw_piece, SAMPLE_RATE * 3)
+        } else {
+            raw_piece.len()
+        };
+        let piece_end = self.chunk_start + cut;
+        let piece = if self.active.trim_silence {
+            audio::trim_silence(&raw_piece[..cut], level)
+        } else {
+            raw_piece[..cut].to_vec()
+        };
         self.chunk_start = piece_end;
         if piece.len() < SAMPLE_RATE * MIN_CLIP.as_millis() as usize / 1000 {
             return;
         }
+        // Abort any in-flight live preview so the chunk gets the speech engine immediately.
+        self.partial_abort.store(true, std::sync::atomic::Ordering::Relaxed);
         if self.context_value.is_none() {
             self.context_value = self.context.as_ref().and_then(|rx| rx.try_recv().ok());
         }
@@ -1351,9 +1382,16 @@ impl App {
         let total = (seconds * SAMPLE_RATE as f32) as usize;
         let from = self.chunk_start.max(total.saturating_sub(SAMPLE_RATE * window));
         let samples = rec.snapshot_from(from);
+        let samples = if self.active.trim_silence {
+            audio::trim_silence(&samples, self.active.silence_level)
+        } else {
+            samples
+        };
         // Just after a piece was cut off it's only silence: nothing new to show (and
         // Whisper would make up words).
-        if !audio::has_sound(&samples, SAMPLE_RATE as u32) {
+        if samples.len() < SAMPLE_RATE * MIN_CLIP.as_millis() as usize / 1000
+            || !audio::has_sound(&samples, SAMPLE_RATE as u32)
+        {
             return;
         }
         self.partial_running = true;

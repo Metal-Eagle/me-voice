@@ -35,8 +35,9 @@ if ((Test-Path $clangCl) -and (Test-Path (Join-Path $ninjaDir 'ninja.exe'))) {
     $env:CMAKE_GENERATOR = 'Ninja'
     $env:CMAKE_C_COMPILER = 'clang-cl'
     $env:CMAKE_CXX_COMPILER = 'clang-cl'
-    $cFlags = '/MD /O2 /Ob2 /DNDEBUG /fp:fast -clang:-fno-finite-math-only'
-    $cxxFlags = '/MD /O2 /Ob2 /EHsc /DNDEBUG /fp:fast -clang:-fno-finite-math-only'
+    $cFlags = '/MD /O2 /Ob2 /DNDEBUG /fp:fast -clang:-O3 -clang:-fno-finite-math-only'
+    $cxxFlags = '/MD /O2 /Ob2 /EHsc /DNDEBUG /fp:fast -clang:-O3 -clang:-fno-finite-math-only'
+    $env:GGML_LLAMAFILE = 'ON'
     if (-not $Installer) {
         # Tune for the local CPU (e.g. AVX-VNNI on modern Intel/AMD) for faster Q8_0 matmul.
         $cFlags += ' -clang:-march=native'
@@ -48,6 +49,7 @@ if ((Test-Path $clangCl) -and (Test-Path (Join-Path $ninjaDir 'ninja.exe'))) {
     $env:CMAKE_C_FLAGS_RELWITHDEBINFO = $cFlags
     $env:CMAKE_CXX_FLAGS_RELWITHDEBINFO = $cxxFlags
 } else {
+    $env:GGML_LLAMAFILE = 'ON'
     $env:CMAKE_C_FLAGS_RELEASE = '/MD /O2 /Ob2 /DNDEBUG /fp:fast'
     $env:CMAKE_CXX_FLAGS_RELEASE = '/MD /O2 /Ob2 /DNDEBUG /fp:fast'
 }

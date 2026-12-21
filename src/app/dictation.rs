@@ -21,7 +21,7 @@ pub fn transcribe(
 }
 
 /// The model for a run: the small preview model for live text (when it's downloaded and
-/// knows the language), the main (accurate) model otherwise.
+/// knows the language), or the smallest downloaded compatible model, falling back to main.
 pub(super) fn pick_model(settings: &Settings, light: bool) -> Result<models::Model> {
     let main = models::find(&settings.model_id).ok_or_else(|| anyhow!("unknown model {}", settings.model_id))?;
     if !light {
@@ -31,7 +31,18 @@ pub(super) fn pick_model(settings: &Settings, light: bool) -> Result<models::Mod
     // English nonsense while you speak Dutch.
     let speaks = |m: &models::Model| settings.language == "auto" && m.languages.iter().any(|l| l == "auto")
         || m.languages.iter().any(|l| *l == settings.language);
-    Ok(models::find(&settings.preview_model_id).filter(|m| m.is_downloaded() && speaks(m)).unwrap_or(main))
+    if let Some(chosen) = models::find(&settings.preview_model_id).filter(|m| m.is_downloaded() && speaks(m)) {
+        return Ok(chosen);
+    }
+    // If the configured preview model isn't downloaded, automatically pick the smallest
+    // downloaded compatible model so live preview stays fast instead of running a huge main model.
+    let main_size = main.size_mb.unwrap_or(u64::MAX);
+    let fastest = models::list()
+        .into_iter()
+        .filter(|m| m.id != main.id && m.is_downloaded() && speaks(m))
+        .filter(|m| m.size_mb.unwrap_or(u64::MAX) < main_size)
+        .min_by_key(|m| m.size_mb.unwrap_or(u64::MAX));
+    Ok(fastest.unwrap_or(main))
 }
 
 /// Like `transcribe`, with `hints` (names from the screen) put before the dictionary

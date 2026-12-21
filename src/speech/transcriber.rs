@@ -19,14 +19,18 @@ const FRAMES_PER_SECOND: f32 = 50.0;
 const FULL_AUDIO_CTX: i32 = 1500;
 /// Extra frames on top of the clip length (~0.48 s), so words at the very end aren't cut off.
 const AUDIO_CTX_MARGIN: i32 = 24;
+/// Larger safety margin (~2.5 s) and minimum window (~7.7 s) for standard (non-ACFT) Whisper models
+/// so they skip encoding 20+ seconds of trailing silence without hurting accuracy.
+const NON_ACFT_AUDIO_CTX_MARGIN: i32 = 128;
+const NON_ACFT_AUDIO_CTX_MIN: i32 = 384;
 
 /// Main model plus (optionally) a small, fast one for the live preview.
 const MAX_LOADED: usize = 2;
 
 /// A loaded speech model of either engine.
 enum Loaded {
-    /// The state (work buffers) is kept and reused, so each run skips allocating it.
-    Whisper(WhisperContext, Option<WhisperState>),
+    /// The state (work buffers) is created at load time and reused, so even the first run skips allocating it.
+    Whisper(WhisperContext, WhisperState),
     Parakeet(Box<ParakeetModel>),
 }
 
@@ -82,7 +86,11 @@ impl Transcriber {
             self.loaded.remove(0);
         }
         let loaded = match engine {
-            Engine::Whisper => Loaded::Whisper(load_whisper(model_path)?, None),
+            Engine::Whisper => {
+                let ctx = load_whisper(model_path)?;
+                let state = ctx.create_state().map_err(|e| anyhow!("creating state: {e}"))?;
+                Loaded::Whisper(ctx, state)
+            }
             Engine::Parakeet => {
                 let model = ParakeetModel::load(model_path, &Quantization::Int8)
                     .map_err(|e| anyhow!("loading model {}: {e}", model_path.display()))?;
@@ -108,12 +116,7 @@ impl Transcriber {
         }
         let loaded = self.load(req.model_path, req.engine)?;
         let text = match loaded {
-            Loaded::Whisper(ctx, state) => {
-                if state.is_none() {
-                    *state = Some(ctx.create_state().map_err(|e| anyhow!("creating state: {e}"))?);
-                }
-                whisper_text(state.as_mut().unwrap(), samples, req)?
-            }
+            Loaded::Whisper(_ctx, state) => whisper_text(state, samples, req)?,
             Loaded::Parakeet(model) => parakeet_text(model, samples)?,
         };
         self.last_used = Instant::now();
@@ -140,14 +143,26 @@ fn whisper_text(state: &mut WhisperState, samples: &[f32], req: &Request) -> Res
         Cow::Borrowed(samples)
     };
 
+    let seconds = audio.len() as f32 / SAMPLE_RATE as f32;
+    let threads = if req.light {
+        (thread_count(req.threads) / 2).clamp(1, 4)
+    } else {
+        thread_count(req.threads)
+    };
+
     let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-    params.set_n_threads(thread_count(req.threads));
+    params.set_n_threads(threads);
+    params.set_n_max_text_ctx(if req.prompt.is_empty() { 0 } else { 64 });
     // The preview only needs the running text, not segment boundaries.
     params.set_single_segment(req.light);
     params.set_language(if req.language == "auto" { None } else { Some(req.language) });
     params.set_no_context(true);
     params.set_no_timestamps(true);
     params.set_suppress_blank(true);
+    params.set_suppress_nst(true);
+    // Cap tokens proportionally to clip length so noisy/silent audio can never trigger a
+    // runaway 224-token hallucination loop (which costs seconds on slow CPUs).
+    params.set_max_tokens(((seconds * 12.0).ceil() as i32).clamp(32, 224));
     // No temperature fallback: by default Whisper decodes the same audio up to five more
     // times when it's unsure. That costs seconds and causes repeated/stumbling words.
     // ME_VOICE_FALLBACK=1 turns it back on (testing).
@@ -161,15 +176,40 @@ fn whisper_text(state: &mut WhisperState, samples: &[f32], req: &Request) -> Res
     if !req.prompt.is_empty() {
         params.set_initial_prompt(req.prompt);
     }
-    // Not using whisper's abort callback: in whisper-rs 0.16 it fired at random and made
-    // most live-preview runs fail (error -6). Preview runs are short enough (<0.1 s with
-    // the small model) that the final transcription can simply wait for them.
-    let _ = &req.abort;
-    if req.acft {
-        params.set_audio_ctx(audio_ctx_for(audio.len()));
+    // Raw abort callback: unlike whisper-rs 0.16's buggy `set_abort_callback_safe`, this
+    // passes a direct pointer to our AtomicBool (kept alive in `req.abort` for the duration
+    // of `state.full`), letting a stale live preview stop immediately when you finish talking.
+    if let Some(abort) = &req.abort {
+        unsafe extern "C" fn abort_cb(user_data: *mut std::ffi::c_void) -> bool {
+            if user_data.is_null() {
+                return false;
+            }
+            unsafe { (*(user_data as *const std::sync::atomic::AtomicBool)).load(std::sync::atomic::Ordering::Relaxed) }
+        }
+        unsafe {
+            params.set_abort_callback(Some(abort_cb));
+            params.set_abort_callback_user_data(std::sync::Arc::as_ptr(abort) as *mut std::ffi::c_void);
+        }
+    }
+    let audio_ctx = if let Some(override_ctx) = std::env::var("ME_VOICE_AUDIO_CTX").ok().and_then(|v| v.parse::<i32>().ok()) {
+        override_ctx.clamp(0, FULL_AUDIO_CTX)
+    } else if req.acft {
+        audio_ctx_for(audio.len())
+    } else {
+        audio_ctx_for_standard(audio.len())
+    };
+    if audio_ctx > 0 && audio_ctx < FULL_AUDIO_CTX {
+        params.set_audio_ctx(audio_ctx);
     }
 
-    state.full(params, &audio).map_err(|e| anyhow!("transcribing: {e}"))?;
+    match state.full(params, &audio) {
+        Ok(_) => {}
+        // Aborted intentionally when the user stopped talking or a chunk took over.
+        Err(_) if req.abort.as_ref().is_some_and(|a| a.load(std::sync::atomic::Ordering::Relaxed)) => {
+            return Ok(String::new());
+        }
+        Err(e) => return Err(anyhow!("transcribing: {e}")),
+    }
 
     let mut text = String::new();
     for segment in state.as_iter() {
@@ -185,10 +225,19 @@ fn parakeet_text(model: &mut ParakeetModel, samples: &[f32]) -> Result<String> {
     Ok(result.text)
 }
 
-/// Number of encoder frames for a clip of `n_samples`, capped at the full 30 s window.
+/// Number of encoder frames for an ACFT clip of `n_samples`, capped at the full 30 s window.
 pub fn audio_ctx_for(n_samples: usize) -> i32 {
     let seconds = n_samples as f32 / SAMPLE_RATE as f32;
     ((seconds * FRAMES_PER_SECOND).ceil() as i32 + AUDIO_CTX_MARGIN).min(FULL_AUDIO_CTX)
+}
+
+/// Safe shortened encoder window for standard (non-ACFT) Whisper models such as large-v3-turbo:
+/// keeps a generous margin and minimum floor so short clips don't encode 20+ s of silence.
+pub fn audio_ctx_for_standard(n_samples: usize) -> i32 {
+    let seconds = n_samples as f32 / SAMPLE_RATE as f32;
+    let raw = ((seconds * FRAMES_PER_SECOND).ceil() as i32 + NON_ACFT_AUDIO_CTX_MARGIN).max(NON_ACFT_AUDIO_CTX_MIN);
+    // Round up to a multiple of 64 for SIMD-friendly attention dimensions.
+    (((raw + 63) / 64) * 64).min(FULL_AUDIO_CTX)
 }
 
 /// Reads an on/off switch from the environment (for speed testing); `default` otherwise.
@@ -248,17 +297,30 @@ fn physical_cores() -> Option<usize> {
         if GetLogicalProcessorInformationEx(RelationProcessorCore, buf.as_mut_ptr().cast(), &mut len) == 0 {
             return None;
         }
-        let mut count = 0usize;
+        let mut classes = Vec::new();
         let mut offset = 0usize;
         while offset < len as usize {
             let info = &*(buf.as_ptr().add(offset) as *const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX);
             if info.Size == 0 {
                 break;
             }
-            count += 1;
+            classes.push(info.Anonymous.Processor.EfficiencyClass);
             offset += info.Size as usize;
         }
-        (count > 0).then_some(count)
+        if classes.is_empty() {
+            return None;
+        }
+        // On 3-tier hybrid CPUs (P + E + LP-E cores, e.g. Intel Core Ultra), exclude the
+        // slowest LP-E tier so ggml's barrier never stalls waiting for a tiny LP-E core.
+        let min_class = *classes.iter().min().unwrap();
+        let max_class = *classes.iter().max().unwrap();
+        if max_class >= min_class + 2 {
+            let fast = classes.iter().filter(|&&c| c > min_class).count();
+            if fast > 0 {
+                return Some(fast);
+            }
+        }
+        Some(classes.len())
     })
 }
 
@@ -281,5 +343,12 @@ mod tests {
         assert_eq!(auto_threads(32), 8);
         assert_eq!(auto_threads_for(16, Some(8)), 8);
         assert_eq!(auto_threads_for(16, Some(16)), 10);
+    }
+
+    #[test]
+    fn standard_audio_ctx_is_bounded_and_aligned() {
+        assert_eq!(audio_ctx_for_standard(SAMPLE_RATE * 2), 384);
+        assert_eq!(audio_ctx_for_standard(SAMPLE_RATE * 6), 448);
+        assert_eq!(audio_ctx_for_standard(SAMPLE_RATE * 30), FULL_AUDIO_CTX);
     }
 }
