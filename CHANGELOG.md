@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.7.1 - 2026-12-22
+
+- Much faster (Windows): speech recognition runs on your graphics card when the PC has a separate one, up to about 28× faster. See 2.7.0 below for the details.
+- Includes everything from 2.7.0 and 2.6.1 below (neither was published: the 2.7.0 Windows build failed on GitHub). No other app changes.
+
 ## 2.7.0 - 2026-12-22
 
 - Much faster (Windows): speech recognition runs on your graphics card when the PC has a separate one (NVIDIA, AMD or Intel Arc). On a laptop with an NVIDIA RTX card, 25 seconds of speech took 0.24 s instead of 3 s with Multilingual 244 (about 12× faster), and 0.28 s instead of 7.9 s with Whisper large-v3 turbo (about 28×). That makes the large, most accurate models quick enough for everyday dictation.
