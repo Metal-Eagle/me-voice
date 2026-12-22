@@ -135,11 +135,18 @@ fn load_whisper(model_path: &Path) -> Result<WhisperContext> {
     let mut ctx_params = WhisperContextParameters::default();
     // Use GPU automatically when built with a GPU backend (Metal on macOS, Vulkan on Windows);
     // ME_VOICE_GPU=0 forces CPU (testing).
-    ctx_params.use_gpu(env_flag("ME_VOICE_GPU", true));
-    ctx_params.gpu_device(gpu_device());
-    // Flash attention: measured slower on CPU (1.53 s vs 1.27 s for 20 s of speech), so off.
-    // ME_VOICE_FLASH=1 turns it on (testing; may help on GPU builds).
-    ctx_params.flash_attn(env_flag("ME_VOICE_FLASH", false));
+    let gpu = gpu_device();
+    let use_gpu = env_flag("ME_VOICE_GPU", gpu.is_some());
+    ctx_params.use_gpu(use_gpu);
+    ctx_params.gpu_device(gpu.as_ref().map_or(0, |(index, _)| *index));
+    crate::app::log::write(&match (&gpu, use_gpu) {
+        (Some((_, name)), true) => format!("speech engine on the GPU ({name})"),
+        _ => "speech engine on the CPU".to_string(),
+    });
+    // Flash attention: slower on the CPU (1.53 s vs 1.27 s for 20 s of speech), faster on the
+    // GPU (large-v3-turbo, 25 s of speech: 0.30 s vs 0.44 s), so only on with the GPU.
+    // ME_VOICE_FLASH=0/1 overrides it (testing).
+    ctx_params.flash_attn(env_flag("ME_VOICE_FLASH", use_gpu));
     WhisperContext::new_with_params(model_path, ctx_params).map_err(|e| anyhow!("loading model {}: {e}", model_path.display()))
 }
 
@@ -253,33 +260,141 @@ pub fn audio_ctx_for_standard(n_samples: usize) -> i32 {
     (((raw + 63) / 64) * 64).min(FULL_AUDIO_CTX)
 }
 
-/// Which GPU Whisper uses, counted the way whisper.cpp counts them (built-in and separate
-/// GPUs together). Laptops often have both, and the built-in one tends to be listed first,
-/// so this picks the first separate (discrete) GPU, falling back to the first GPU.
-/// `ME_VOICE_GPU_DEVICE` overrides it (testing).
-fn gpu_device() -> i32 {
-    if let Some(n) = std::env::var("ME_VOICE_GPU_DEVICE").ok().and_then(|v| v.parse::<i32>().ok()) {
-        return n.max(0);
-    }
+/// The GPU Whisper should use, counted the way whisper.cpp counts them (built-in and separate
+/// GPUs together), and its name; `None` means the CPU. Only a separate (discrete) GPU is
+/// used, or Apple's GPU through Metal, which counts as one: through Vulkan a built-in GPU was
+/// far slower than the CPU (Intel Arc 140T: 37 s instead of 3 s for 25 s of speech).
+/// `ME_VOICE_GPU_DEVICE` picks one by number (testing).
+fn gpu_device() -> Option<(i32, String)> {
     // ggml's device registry, linked in through whisper.cpp; whisper-rs doesn't expose it.
     unsafe extern "C" {
         fn ggml_backend_dev_count() -> usize;
         fn ggml_backend_dev_get(index: usize) -> *mut std::ffi::c_void;
         fn ggml_backend_dev_type(device: *mut std::ffi::c_void) -> std::ffi::c_int;
+        fn ggml_backend_dev_description(device: *mut std::ffi::c_void) -> *const std::ffi::c_char;
     }
     const GPU: std::ffi::c_int = 1;
     const IGPU: std::ffi::c_int = 2;
+    let wanted = std::env::var("ME_VOICE_GPU_DEVICE").ok().and_then(|v| v.parse::<i32>().ok());
     let mut index = 0;
     unsafe {
         for i in 0..ggml_backend_dev_count() {
-            match ggml_backend_dev_type(ggml_backend_dev_get(i)) {
-                GPU => return index,
-                IGPU => index += 1,
-                _ => {}
+            let device = ggml_backend_dev_get(i);
+            let kind = ggml_backend_dev_type(device);
+            if kind != GPU && kind != IGPU {
+                continue;
+            }
+            if wanted.map_or(kind == GPU, |n| n == index) {
+                let description = ggml_backend_dev_description(device);
+                let name = if description.is_null() {
+                    String::new()
+                } else {
+                    std::ffi::CStr::from_ptr(description).to_string_lossy().into_owned()
+                };
+                return Some((index, name));
+            }
+            index += 1;
+        }
+    }
+    None
+}
+
+/// Windows GPU builds delay-load vulkan-1.dll (see scripts/build.ps1), so me-voice still
+/// starts on a PC without a Vulkan driver. But whisper.cpp asks Vulkan for its GPUs the first
+/// time it runs, and a missing DLL would then crash the app. These loader hooks answer
+/// instead with a stand-in Vulkan that reports version 1.0: whisper.cpp needs 1.2, so it
+/// skips the GPU and uses the CPU. `ME_VOICE_NO_VULKAN=1` takes this path on purpose (testing).
+#[cfg(all(windows, feature = "vulkan"))]
+#[allow(non_upper_case_globals)]
+mod no_vulkan {
+    use std::ffi::{c_char, c_void, CStr};
+    use std::ptr::null;
+
+    /// `DelayLoadInfo` from delayimp.h.
+    #[repr(C)]
+    struct DelayLoadInfo {
+        cb: u32,
+        pidd: *const c_void,
+        ppfn: *mut *const c_void,
+        sz_dll: *const c_char,
+        import_by_name: i32,
+        proc_name: *const c_char,
+        hmod_cur: *mut c_void,
+        pfn_cur: *const c_void,
+        last_error: u32,
+    }
+
+    type Hook = unsafe extern "system" fn(u32, *const DelayLoadInfo) -> *const c_void;
+
+    const DLI_NOTE_PRE_LOAD_LIBRARY: u32 = 1;
+    const DLI_FAIL_LOAD_LIB: u32 = 3;
+    const DLI_FAIL_GET_PROC: u32 = 4;
+
+    #[unsafe(no_mangle)]
+    #[used]
+    static __pfnDliFailureHook2: Hook = failure;
+    #[unsafe(no_mangle)]
+    #[used]
+    static __pfnDliNotifyHook2: Hook = notify;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> *const c_void;
+    }
+
+    unsafe fn is_vulkan(info: *const DelayLoadInfo) -> bool {
+        unsafe {
+            !info.is_null()
+                && !(*info).sz_dll.is_null()
+                && CStr::from_ptr((*info).sz_dll).to_bytes().eq_ignore_ascii_case(b"vulkan-1.dll")
+        }
+    }
+
+    /// Testing: pretend vulkan-1.dll is missing by handing the loader our own exe instead,
+    /// which doesn't export any Vulkan function.
+    unsafe extern "system" fn notify(note: u32, info: *const DelayLoadInfo) -> *const c_void {
+        if note == DLI_NOTE_PRE_LOAD_LIBRARY && unsafe { is_vulkan(info) } && std::env::var_os("ME_VOICE_NO_VULKAN").is_some() {
+            return unsafe { GetModuleHandleW(null()) };
+        }
+        null()
+    }
+
+    /// vulkan-1.dll didn't load: use our exe as its stand-in, then hand out the stand-in
+    /// `vkGetInstanceProcAddr` when the loader can't find it there.
+    unsafe extern "system" fn failure(note: u32, info: *const DelayLoadInfo) -> *const c_void {
+        unsafe {
+            if !is_vulkan(info) {
+                return null();
+            }
+            match note {
+                DLI_FAIL_LOAD_LIB => GetModuleHandleW(null()),
+                DLI_FAIL_GET_PROC
+                    if (*info).import_by_name != 0
+                        && !(*info).proc_name.is_null()
+                        && CStr::from_ptr((*info).proc_name).to_bytes() == b"vkGetInstanceProcAddr" =>
+                {
+                    get_instance_proc_addr as *const c_void
+                }
+                _ => null(),
             }
         }
     }
-    0
+
+    /// Knows only `vkEnumerateInstanceVersion`, which is all whisper.cpp asks before giving up.
+    unsafe extern "system" fn get_instance_proc_addr(_instance: *const c_void, name: *const c_char) -> *const c_void {
+        if !name.is_null() && unsafe { CStr::from_ptr(name) }.to_bytes() == b"vkEnumerateInstanceVersion" {
+            enumerate_instance_version as *const c_void
+        } else {
+            null()
+        }
+    }
+
+    unsafe extern "system" fn enumerate_instance_version(version: *mut u32) -> i32 {
+        if !version.is_null() {
+            unsafe { *version = 1 << 22 }; // VK_API_VERSION_1_0
+        }
+        0 // VK_SUCCESS
+    }
 }
 
 /// Reads an on/off switch from the environment (for speed testing); `default` otherwise.

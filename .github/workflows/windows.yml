@@ -14,6 +14,20 @@ jobs:
       # The runner has Visual Studio, LLVM and Rust; Inno Setup is added here.
       - name: Install Inno Setup
         run: choco install innosetup -y --no-progress
+      # The Vulkan SDK lets build.ps1 build whisper.cpp with GPU support. Pinned: the shader
+      # compiler in newer SDKs (1.4.370) rejects some of this whisper.cpp's shaders, and the
+      # build then fails to link.
+      - name: Install Vulkan SDK
+        shell: pwsh
+        run: |
+          $version = '1.4.335.0'
+          $setup = "$env:RUNNER_TEMP\vulkansdk.exe"
+          Invoke-WebRequest "https://sdk.lunarg.com/sdk/download/$version/windows/vulkansdk-windows-X64-$version.exe" -OutFile $setup
+          # A GUI exe: PowerShell would not wait for it without Start-Process -Wait.
+          $p = Start-Process $setup -ArgumentList '--root', "C:\VulkanSDK\$version", '--accept-licenses', '--default-answer', '--confirm-command', 'install' -Wait -PassThru
+          if ($p.ExitCode -ne 0 -or -not (Test-Path "C:\VulkanSDK\$version\Lib\vulkan-1.lib")) { throw "Vulkan SDK install failed ($($p.ExitCode))" }
+          "VULKAN_SDK=C:\VulkanSDK\$version" | Out-File -Append $env:GITHUB_ENV
+          "C:\VulkanSDK\$version\Bin" | Out-File -Append $env:GITHUB_PATH
       - name: Run tests
         shell: pwsh
         run: .\scripts\build.ps1 -Test

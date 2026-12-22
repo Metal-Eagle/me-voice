@@ -147,6 +147,8 @@ Always build through `scripts\build.ps1`. It loads the Visual Studio build envir
 .\scripts\build.ps1 -Installer  # release build + installer -> installer\output\me-voice-setup-<version>.exe
 ```
 
+**GPU (Windows):** with the Vulkan SDK installed and `VULKAN_SDK` set, `build.ps1` builds with GPU support. Speech recognition then runs on a separate GPU (NVIDIA, AMD, Intel Arc cards), up to about 30x faster than on the CPU (more for bigger models); a built-in GPU is skipped because it was slower than the CPU. Without a separate GPU or a Vulkan driver the app uses the CPU. Use SDK 1.4.335.0 (`winget install --id KhronosGroup.VulkanSDK -e --version 1.4.335.0`): newer SDKs fail to build this whisper.cpp. The log shows `speech engine on the GPU (...)` or `on the CPU`.
+
 The installer needs [Inno Setup](https://jrsoftware.org/isinfo.php): `winget install --id JRSoftware.InnoSetup -e`.
 The installer script is [`installer/me-voice.iss`](installer/me-voice.iss). The version comes from `Cargo.toml`.
 
