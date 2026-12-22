@@ -4,6 +4,7 @@
 mod about;
 mod ai;
 mod behaviour;
+mod lab;
 mod profiles;
 mod shortcuts;
 mod speech;
@@ -21,7 +22,7 @@ use eframe::egui;
 
 use crate::app::ipc::{self, Command};
 use crate::speech::models::{self, Engine, Model};
-use crate::settings::{config_dir, models_dir, AiProvider, ContextLevel, ExtraShortcut, HotkeyMode, InsertMode, Profile, Settings, ShortcutAction};
+use crate::settings::{config_dir, models_dir, AiProvider, ContextLevel, ExtraShortcut, HotkeyMode, InsertMode, LabAction, Profile, Settings, ShortcutAction};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -34,6 +35,7 @@ enum Page {
     Profiles,
     Ai,
     Voice,
+    Lab,
     About,
 }
 
@@ -43,6 +45,7 @@ enum Capture {
     Cancel,
     /// Extra shortcut at this index.
     Extra(usize),
+    Lab(LabAction),
 }
 
 #[derive(Default)]
@@ -184,6 +187,7 @@ pub fn run() -> Result<()> {
         Ok("profiles") => Page::Profiles,
         Ok("ai") => Page::Ai,
         Ok("voice") => Page::Voice,
+        Ok("lab") => Page::Lab,
         Ok("about") => Page::About,
         Ok("shortcut") => Page::Shortcut,
         Ok("history") => Page::History,
@@ -325,6 +329,7 @@ impl SettingsApp {
                 (Page::Profiles, Icon::Layers, "Profiles"),
                 (Page::Ai, Icon::Sparkle, "AI"),
                 (Page::Voice, Icon::Speaker, "Voice"),
+                (Page::Lab, Icon::Flask, "Lab"),
                 (Page::About, Icon::Info, "About"),
             ] {
                 if theme::nav_item(ui, icon, label, self.page == page) {
@@ -333,7 +338,7 @@ impl SettingsApp {
                     }
                     match page {
                         Page::History | Page::Dashboard => self.history.set_entries(crate::text::history::load()),
-                        Page::Speech | Page::Voice => self.check_downloads(),
+                        Page::Speech | Page::Voice | Page::Lab => self.check_downloads(),
                         _ => {}
                     }
                     self.page = page;
@@ -386,6 +391,7 @@ impl SettingsApp {
                             Page::Profiles => self.profiles_page(ui),
                             Page::Ai => self.ai_page(ui),
                             Page::Voice => self.voice_page(ui),
+                            Page::Lab => self.lab_page(ui),
                             Page::About => self.about_page(ui),
                         }
                     });
@@ -627,6 +633,16 @@ fn save_bmp(path: &Path, image: &egui::ColorImage) -> std::io::Result<()> {
         out.extend_from_slice(&[c.b(), c.g(), c.r(), 255]);
     }
     std::fs::write(path, out)
+}
+
+/// Opens a web page in the default browser.
+fn open_url(url: &str) {
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", url]).spawn();
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
 }
 
 fn open_path(path: &Path) {

@@ -587,6 +587,59 @@ pub fn speak_blocking(text: &str, v: &crate::settings::VoiceSettings) -> Result<
         return Ok(());
     }
     let samples = rendered(text, v)?;
+    play_rendered(text, &samples, v)
+}
+
+/// The text being read aloud (a new number for each), 0 = none.
+static READING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Lab "Read selection aloud": reads the pieces one after the other, rendering the next one while
+/// one plays. Blocks until it's done or `stop_reading` is called.
+pub fn read_aloud(pieces: Vec<String>, v: &crate::settings::VoiceSettings) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    stop_reading();
+    let id = LAST.fetch_add(1, SeqCst) + 1;
+    READING.store(id, SeqCst);
+    let reading = || READING.load(SeqCst) == id;
+    let result = std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        scope.spawn(move || {
+            for piece in pieces.into_iter().take_while(|_| reading()) {
+                // Not cached: a long text would stay in memory for good.
+                let samples = render(&piece, v);
+                if tx.send((piece, samples)).is_err() {
+                    break;
+                }
+            }
+        });
+        for (piece, samples) in rx {
+            let samples = samples?;
+            if !reading() {
+                break;
+            }
+            play_rendered(&piece, &samples, v)?;
+        }
+        Ok(())
+    });
+    let _ = READING.compare_exchange(id, 0, SeqCst, SeqCst);
+    if !v.talk_back {
+        // Nothing else uses the voice: give its few hundred MB back.
+        *ENGINE.lock().unwrap() = None;
+    }
+    result
+}
+
+/// Stops reading aloud. Returns whether something was being read.
+pub fn stop_reading() -> bool {
+    let was_reading = READING.swap(0, std::sync::atomic::Ordering::SeqCst) != 0;
+    if was_reading {
+        stop();
+    }
+    was_reading
+}
+
+fn play_rendered(text: &str, samples: &[f32], v: &crate::settings::VoiceSettings) -> Result<()> {
     // One line at a time: a later line waits for the one playing instead of talking over it.
     let _speaking = SPEAKING.lock().unwrap_or_else(|e| e.into_inner());
     crate::speech::sound::STOP_SPEECH.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -699,20 +752,31 @@ fn apply_pronunciations(text: &str, rules: &str) -> String {
     out
 }
 
+fn voice_id(v: &crate::settings::VoiceSettings) -> &str {
+    if v.voice.is_empty() { DEFAULT_VOICE } else { v.voice.as_str() }
+}
+
+fn render(text: &str, v: &crate::settings::VoiceSettings) -> Result<Vec<f32>> {
+    synthesize(&apply_pronunciations(text, &v.pronunciations), v)
+}
+
+fn synthesize(text: &str, v: &crate::settings::VoiceSettings) -> Result<Vec<f32>> {
+    let voice = voice_id(v);
+    let mut engine = ENGINE.lock().unwrap();
+    if engine.as_ref().is_none_or(|(id, _)| id != voice) {
+        *engine = Some((voice.to_string(), Kokoro::load(&dir(), voice)?));
+    }
+    engine.as_mut().unwrap().1.synthesize(text, v.speed.clamp(0.5, 2.0))
+}
+
 fn rendered(text: &str, v: &crate::settings::VoiceSettings) -> Result<std::sync::Arc<Vec<f32>>> {
     let text = &apply_pronunciations(text, &v.pronunciations);
-    let voice = if v.voice.is_empty() { DEFAULT_VOICE } else { v.voice.as_str() };
+    let voice = voice_id(v);
     let key = format!("{voice}|{:.2}|{text}", v.speed);
     if let Some(s) = CACHE.lock().unwrap().as_ref().and_then(|c| c.get(&key).cloned()) {
         return Ok(s);
     }
-    let samples = {
-        let mut engine = ENGINE.lock().unwrap();
-        if engine.as_ref().is_none_or(|(id, _)| id != voice) {
-            *engine = Some((voice.to_string(), Kokoro::load(&dir(), voice)?));
-        }
-        std::sync::Arc::new(engine.as_mut().unwrap().1.synthesize(text, v.speed.clamp(0.5, 2.0))?)
-    };
+    let samples = std::sync::Arc::new(synthesize(text, v)?);
     CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, samples.clone());
     Ok(samples)
 }

@@ -322,6 +322,24 @@ pub fn trim_silence(samples: &[f32], level: f32) -> Vec<f32> {
         .collect()
 }
 
+/// Lab "Quiet voice": raises soft speech to a normal level (at most 10x). Normal speech stays as
+/// it is, and so does near-silence, or the model would make up words from the noise.
+pub fn boost_quiet(samples: &[f32]) -> Vec<f32> {
+    const TARGET: f32 = 0.08;
+    const MAX_GAIN: f32 = 10.0;
+    const NOISE: f32 = 0.0008;
+    let rms = |f: &[f32]| (f.iter().map(|s| s * s).sum::<f32>() / f.len().max(1) as f32).sqrt();
+    let mut loudness: Vec<f32> = samples.chunks(frame_len(SAMPLE_RATE as u32)).map(rms).collect();
+    loudness.sort_by(f32::total_cmp);
+    // The louder moments are the voice; the very loudest may be a click or a bump.
+    let voice = loudness.get(loudness.len() * 9 / 10).copied().unwrap_or(0.0);
+    if voice < NOISE || voice >= TARGET {
+        return samples.to_vec();
+    }
+    let gain = (TARGET / voice).min(MAX_GAIN);
+    samples.iter().map(|s| (s * gain).clamp(-1.0, 1.0)).collect()
+}
+
 /// Finds the quietest 40 ms split point within the last `search_tail` samples of 16 kHz audio.
 /// Used as a last-resort chunk boundary during long continuous speech without pauses.
 pub fn quietest_split(samples: &[f32], search_tail: usize) -> usize {
@@ -375,6 +393,17 @@ mod tests {
 
     fn join(parts: &[Vec<f32>]) -> Vec<f32> {
         parts.concat()
+    }
+
+    #[test]
+    fn only_soft_speech_is_boosted() {
+        let tone = |level: f32| -> Vec<f32> { (0..RATE).map(|i| level * (i as f32 * 0.2).sin()).collect() };
+        let peak = |s: &[f32]| s.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let soft = boost_quiet(&tone(0.02));
+        assert!(peak(&soft) > 0.1 && peak(&soft) < 0.13, "{}", peak(&soft));
+        assert_eq!(boost_quiet(&tone(0.3)), tone(0.3));
+        assert_eq!(boost_quiet(&tone(0.0005)), tone(0.0005));
+        assert!(boost_quiet(&[]).is_empty());
     }
 
     #[test]

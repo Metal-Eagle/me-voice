@@ -29,8 +29,7 @@ pub(super) fn pick_model(settings: &Settings, light: bool) -> Result<models::Mod
     }
     // Only when it knows the chosen language: an English-only preview would show
     // English nonsense while you speak Dutch.
-    let speaks = |m: &models::Model| settings.language == "auto" && m.languages.iter().any(|l| l == "auto")
-        || m.languages.iter().any(|l| *l == settings.language);
+    let speaks = |m: &models::Model| speaks(m, &settings.language);
     if let Some(chosen) = models::find(&settings.preview_model_id).filter(|m| m.is_downloaded() && speaks(m)) {
         return Ok(chosen);
     }
@@ -43,6 +42,26 @@ pub(super) fn pick_model(settings: &Settings, light: bool) -> Result<models::Mod
         .filter(|m| m.size_mb.unwrap_or(u64::MAX) < main_size)
         .min_by_key(|m| m.size_mb.unwrap_or(u64::MAX));
     Ok(fastest.unwrap_or(main))
+}
+
+fn speaks(model: &models::Model, language: &str) -> bool {
+    model.languages.iter().any(|l| l == language)
+}
+
+/// The model for the Lab's "try again": the chosen one, or else the largest downloaded model
+/// that knows the language and is larger than the one that was used.
+pub(super) fn better_model(used: &Settings, chosen: &str) -> Option<models::Model> {
+    better_of(models::list().into_iter().filter(|m| m.is_downloaded()).collect(), used, chosen)
+}
+
+fn better_of(downloaded: Vec<models::Model>, used: &Settings, chosen: &str) -> Option<models::Model> {
+    let size = |m: &models::Model| m.size_mb.unwrap_or(0);
+    let used_size = models::find(&used.model_id).map_or(0, |m| size(&m));
+    let usable: Vec<models::Model> = downloaded.into_iter().filter(|m| m.id != used.model_id && speaks(m, &used.language)).collect();
+    if let Some(m) = usable.iter().find(|m| m.id == chosen) {
+        return Some(m.clone());
+    }
+    usable.into_iter().filter(|m| size(m) > used_size).max_by_key(size)
 }
 
 /// Like `transcribe`, with `hints` (names from the screen) put before the dictionary
@@ -75,6 +94,8 @@ pub(super) fn raw_text(
     hints: &str,
 ) -> Result<String> {
     let model = pick_model(settings, light)?;
+    let boosted = settings.lab.quiet_voice.then(|| audio::boost_quiet(samples));
+    let samples = boosted.as_deref().unwrap_or(samples);
     let words = cleanup::load_dictionary().prompt();
     let prompt = join_prompt(&[hints, &words]);
     // English-only models always transcribe as English, whatever the language setting says.
@@ -182,7 +203,27 @@ pub(super) fn finish(
         Some((command, rest)) => (Some(command), rest),
         None => (None, text),
     };
-    if wants_polish(settings, &text, command) {
+    let format = (settings.lab.say_format && settings.ai_provider != AiProvider::Off)
+        .then(|| crate::text::lab::spoken_format(&text))
+        .flatten();
+    if let Some((rest, _)) = &format {
+        text = rest.clone();
+    }
+    if settings.lab.code_words {
+        text = crate::text::lab::code_words(&text);
+    }
+    if let Some((_, instruction)) = format {
+        let _ = proxy.send_event(UserEvent::Polishing);
+        // The warmed-up AI was started for polishing, so this one starts fresh.
+        drop(warm);
+        match crate::text::polish::command(settings, &text, instruction, &ai_context, crate::text::polish::Warm::none()) {
+            Ok(formatted) => text = formatted,
+            Err(e) => {
+                log::write(&format!("say the format: {e}"));
+                notify("Couldn't format the text", "The AI didn't answer in time or gave an error, so your own words were used.");
+            }
+        }
+    } else if wants_polish(settings, &text, command) {
         let _ = proxy.send_event(UserEvent::Polishing);
         let started = Instant::now();
         match crate::text::polish::polish(settings, &text, &settings.ai_style, &ai_context, warm) {
@@ -258,6 +299,23 @@ pub(super) fn look_up_t3(in_t3: bool) -> T3Lookup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn try_again_picks_a_larger_model_for_the_language() {
+        let model = |id: &str, size: u64, lang: &str| models::Model {
+            size_mb: Some(size),
+            id: id.into(),
+            languages: vec![lang.into()],
+            ..models::list()[0].clone()
+        };
+        let all = || vec![model("tiny", 1, "nl"), model("big", 50_000, "nl"), model("bigger", 60_000, "nl"), model("english", 90_000, "en")];
+        let used = Settings { language: "nl".into(), ..Default::default() };
+        let id = |m: Option<models::Model>| m.map(|m| m.id);
+        assert_eq!(id(better_of(all(), &used, "")), Some("bigger".into()));
+        assert_eq!(id(better_of(all(), &used, "big")), Some("big".into()));
+        assert_eq!(id(better_of(all(), &used, "english")), Some("bigger".into()));
+        assert_eq!(id(better_of(vec![model("tiny", 1, "nl")], &used, "")), None);
+    }
 
     #[test]
     fn event_loop_does_not_wait_for_a_busy_speech_engine() {

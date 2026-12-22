@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.8.0 - 2026-12-22
+
+- New: **Lab** page with experiments, all off until you switch them on. **Give feedback** opens a GitHub issue with the experiment filled in; nothing is sent by itself.
+  - **Code words**: "camel case user name" becomes `userName`; also snake, kebab and Pascal case.
+  - **Quiet voice**: boosts soft speech, so you can talk quietly.
+  - **Voice notes**: a shortcut adds what you say to a Markdown file, with the time.
+  - **Read selection aloud**: a shortcut reads the selected text with the Kokoro voice (English).
+  - **Try again, better**: a shortcut redoes the last dictation with a larger model and replaces the text.
+  - **Say the format**: pause, then end with "as an email", "as a list" or "in English" and the AI rewrites it.
+  - **Pause music** (Windows): pauses what other apps play while you dictate, and resumes it afterwards.
+
 ## 2.7.1 - 2026-12-22
 
 - Much faster (Windows): speech recognition runs on your graphics card when the PC has a separate one, up to about 28× faster. See 2.7.0 below for the details.

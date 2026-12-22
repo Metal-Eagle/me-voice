@@ -80,6 +80,8 @@ pub struct Overlay {
     opened: std::time::Instant,
     /// Profile name shown after the status label.
     badge: Option<String>,
+    /// Status label once the text is done, e.g. PASTED.
+    done_label: &'static str,
     /// T3 thread (or project) titles to pick from, and the picked one.
     threads: Vec<String>,
     chosen: Option<usize>,
@@ -125,6 +127,7 @@ impl Overlay {
             countdown: None,
             opened: std::time::Instant::now(),
             badge: None,
+            done_label: "PASTED",
             threads: Vec::new(),
             chosen: None,
             new_thread: false,
@@ -156,6 +159,10 @@ impl Overlay {
     pub fn update(&mut self, phase: Phase, levels: Vec<f32>, text: &str) {
         self.frame = (phase, levels, text.to_string());
         self.window.request_redraw();
+    }
+
+    pub fn set_done_label(&mut self, label: &'static str) {
+        self.done_label = label;
     }
 
     /// Shows the profile name after the status ("LISTENING · CHAT"); `None` hides it.
@@ -223,7 +230,7 @@ impl Overlay {
             (Phase::Polishing(false), _) => (YELLOW, "POLISHING".to_string()),
             (Phase::Polishing(true), _) => (YELLOW, "POLISHING · CLAUDE".to_string()),
             (Phase::Choosing(left), _) => (YELLOW, format!("PICK A THREAD · DROPPED IN {left} S")),
-            (Phase::Done, _) => (GREEN, "PASTED".to_string()),
+            (Phase::Done, _) => (GREEN, self.done_label.to_string()),
         };
         let blink = if phase == Phase::Listening {
             0.65 + 0.35 * (self.opened.elapsed().as_secs_f32() * 5.0).cos()

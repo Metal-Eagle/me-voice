@@ -30,7 +30,7 @@ use tao::event::{Event, StartCause};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tray_icon::menu::MenuEvent;
 
-use crate::settings::{AiProvider, ContextLevel, HotkeyMode, InsertMode, Settings, ShortcutAction};
+use crate::settings::{AiProvider, ContextLevel, HotkeyMode, InsertMode, LabAction, Settings, ShortcutAction};
 use crate::speech::audio::{self, Recording};
 use crate::speech::models;
 use crate::speech::sound::{self, Beep};
@@ -128,6 +128,13 @@ enum State {
     Transcribing,
 }
 
+/// The last dictation as it was spoken, for the Lab's "try again". Only ever in memory.
+struct LastAudio {
+    samples: Arc<Vec<f32>>,
+    settings: Settings,
+    target_app: Option<String>,
+}
+
 struct App {
     /// Set while the recording is a spoken reply to this T3 thread (not pasted anywhere).
     reply_to: Option<String>,
@@ -178,6 +185,19 @@ struct App {
     active_profile: Option<String>,
     /// Extra shortcuts that are registered, by hotkey id.
     extra: HashMap<u32, (HotKey, ShortcutAction)>,
+    /// Lab shortcuts that are registered, by hotkey id.
+    lab_keys: HashMap<u32, (HotKey, LabAction)>,
+    /// The current dictation is a voice note: it goes to the notes file instead of the app.
+    note_mode: bool,
+    /// Kept while the Lab's "try again" is on.
+    last_audio: Option<LastAudio>,
+    /// The last dictation was one paste without Enter, so one undo takes it back.
+    last_undoable: bool,
+    /// The last dictation is being transcribed again.
+    retrying: bool,
+    music_paused: bool,
+    /// Status label on the card once the text is done.
+    done_label: &'static str,
     /// Hotkey id of the shortcut that started the current dictation.
     started_by: Option<u32>,
     /// Last dictation, kept in memory only (for paste again, copy and fix).
@@ -369,10 +389,16 @@ pub fn run() -> Result<()> {
                 log::write("quit");
             }
             app.overlay = None;
+            if std::mem::take(&mut app.music_paused) {
+                crate::speech::music::set_paused(false);
+                // The music starts again on its own thread, which ends with the app.
+                std::thread::sleep(Duration::from_millis(300));
+            }
             *control_flow = ControlFlow::Exit;
             return;
         }
         app.check_auto_stop();
+        app.sync_music();
         app.check_t3_timeout();
         app.update_overlay(target);
         if matches!(app.state, State::Idle) && app.hotkeys_dirty && !app.hotkey_paused {
@@ -430,6 +456,13 @@ impl App {
             forced_profile: None,
             active_profile: None,
             extra: HashMap::new(),
+            lab_keys: HashMap::new(),
+            note_mode: false,
+            last_audio: None,
+            last_undoable: false,
+            retrying: false,
+            music_paused: false,
+            done_label: "PASTED",
             started_by: None,
             last_text: String::new(),
             countdown: None,
@@ -503,6 +536,16 @@ impl App {
                 Err(e) => log::write(&format!("invalid shortcut {}: {e}", extra.hotkey)),
             }
         }
+        for (hotkey, action) in self.settings.lab.shortcuts() {
+            let registered = hotkey.parse::<HotKey>().map_err(|e| e.to_string()).and_then(|hk| self.hotkeys.register(hk).map(|()| hk).map_err(|e| e.to_string()));
+            match registered {
+                Ok(hk) => {
+                    log::write(&format!("lab shortcut {hotkey} registered"));
+                    self.lab_keys.insert(hk.id(), (hk, action));
+                }
+                Err(e) => log::write(&format!("could not register lab shortcut {hotkey}: {e}")),
+            }
+        }
         self.sync_key_hook();
     }
 
@@ -516,6 +559,7 @@ impl App {
                 .iter()
                 .copied()
                 .chain(self.extra.values().map(|(hk, _)| *hk))
+                .chain(self.lab_keys.values().map(|(hk, _)| *hk))
                 .chain(self.cancel)
                 .chain(self.digit_keys.values().map(|(hk, _)| *hk))
                 .collect();
@@ -529,6 +573,9 @@ impl App {
             let _ = self.hotkeys.unregister(old);
         }
         for (_, (hk, _)) in self.extra.drain() {
+            let _ = self.hotkeys.unregister(hk);
+        }
+        for (_, (hk, _)) in self.lab_keys.drain() {
             let _ = self.hotkeys.unregister(hk);
         }
         self.sync_key_hook();
@@ -666,6 +713,8 @@ impl App {
         if self.hotkey_paused {
             return;
         }
+        // Any shortcut stops the reading aloud; its own shortcut does only that.
+        let was_reading = e.state == HotKeyState::Pressed && crate::speech::tts::stop_reading();
         // Pressing a shortcut while it talks cuts the voice off (and starts listening as usual).
         if e.state == HotKeyState::Pressed && self.settings.voice.interrupt_by_talking && crate::speech::tts::is_speaking() {
             crate::speech::tts::stop();
@@ -675,7 +724,24 @@ impl App {
         let mut profile = None;
         let mut command = false;
         let mut to_t3 = false;
-        if !is_main {
+        let mut note = false;
+        if let Some(&(_, action)) = self.lab_keys.get(&e.id) {
+            match action {
+                LabAction::VoiceNote => note = true,
+                LabAction::TryAgain => {
+                    if e.state == HotKeyState::Pressed {
+                        self.try_again();
+                    }
+                    return;
+                }
+                LabAction::ReadAloud => {
+                    if e.state == HotKeyState::Pressed && !was_reading && matches!(self.state, State::Idle) {
+                        read_selection(self.settings.voice.clone());
+                    }
+                    return;
+                }
+            }
+        } else if !is_main {
             let action = match self.extra.get(&e.id) {
                 Some((_, action)) => action.clone(),
                 None => return,
@@ -712,6 +778,7 @@ impl App {
                 self.forced_profile = profile.filter(|p| !p.trim().is_empty());
                 self.started_by = Some(e.id);
                 self.command_mode = command;
+                self.note_mode = note;
                 self.force_t3 = to_t3;
                 self.reply_to = None;
                 self.start_recording(self.settings.hotkey_mode == HotkeyMode::TapOnly);
@@ -733,6 +800,7 @@ impl App {
                 State::Idle => {
                     self.forced_profile = None;
                     self.command_mode = false;
+                    self.note_mode = false;
                     self.force_t3 = false;
                     self.start_recording(true);
                 }
@@ -743,6 +811,9 @@ impl App {
                 let old_model = self.settings.model_id.clone();
                 self.settings = Settings::load();
                 self.hotkeys_dirty = true;
+                if !self.settings.lab.try_again {
+                    self.last_audio = None;
+                }
                 let voice = self.settings.voice.clone();
                 STILL_EVERY.store(voice.say_still_working_minutes, std::sync::atomic::Ordering::Relaxed);
                 std::thread::spawn(move || crate::speech::tts::warm_up(&voice));
@@ -774,7 +845,13 @@ impl App {
         self.target_app = crate::text::foreground::app_name();
         let forced = self.forced_profile.take();
         self.active = profiles::effective(&self.settings, self.target_app.as_deref(), forced.as_deref());
-        if self.force_t3 {
+        if self.active.lab.code_words {
+            self.active.ai_style.push_str(" Keep code names such as userName, user_name and user-name exactly as they are.");
+        }
+        if self.note_mode {
+            // Goes to the notes file, never to T3 Code.
+            self.active.insert_mode = InsertMode::Paste;
+        } else if self.force_t3 {
             // This shortcut is for T3 Code: the CLI sends the text there from any program.
             self.active.insert_mode = InsertMode::T3;
         } else if self.active.insert_mode == InsertMode::T3 && !self.target_app.as_deref().is_some_and(apps::is_t3_code_exe) {
@@ -885,6 +962,7 @@ impl App {
     }
 
     fn cancel_recording(&mut self) {
+        self.retrying = false;
         self.reply_to = None;
         self.warm = None;
         self.partial_abort.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -917,6 +995,8 @@ impl App {
         let pieces = self.chunks.clone();
         let job = self.chunk_job.take();
         let has_pieces = job.is_some() || !pieces.lock().unwrap().is_empty();
+        let ordinary = self.reply_to.is_none() && !self.command_mode && !self.note_mode && self.active.insert_mode != InsertMode::T3;
+        let audio = (self.active.lab.try_again && ordinary).then(|| rec.snapshot());
         let tail = rec.stop_from(self.chunk_start);
         // Quiet parts are cut before transcribing: faster, and no made-up words from silence.
         let tail = if self.active.trim_silence { audio::trim_silence(&tail, self.active.silence_level) } else { tail };
@@ -938,6 +1018,11 @@ impl App {
             self.tray.set_status(Status::Idle);
             return;
         }
+        self.last_audio = audio.map(|samples| LastAudio {
+            samples: Arc::new(samples),
+            settings: self.active.clone(),
+            target_app: self.target_app.clone(),
+        });
         // A bit of trailing noise after the last piece is not worth transcribing.
         let tail = if tail.len() < min_clip { Vec::new() } else { tail };
         self.tray.set_status(Status::Transcribing);
@@ -1089,6 +1174,11 @@ impl App {
         self.state = State::Idle;
         self.polishing = false;
         self.tray.set_status(Status::Idle);
+        if std::mem::take(&mut self.retrying) {
+            self.end_t3_choice();
+            self.on_tried_again(result);
+            return;
+        }
         if let Some(thread) = self.reply_to.take() {
             self.end_t3_choice();
             match result {
@@ -1103,12 +1193,16 @@ impl App {
                 let (text, send) = match command {
                     Some(cleanup::VoiceCommand::Scratch) => {
                         // "scratch that": undo the previous paste; nothing is pasted (text is empty).
+                        // Not while noting: nothing was pasted then.
                         log::write("voice command: scratch");
-                        std::thread::spawn(|| {
-                            if let Err(e) = insert::undo() {
-                                log::write(&e.to_string());
-                            }
-                        });
+                        self.last_audio = None;
+                        if !self.note_mode {
+                            std::thread::spawn(|| {
+                                if let Err(e) = insert::undo() {
+                                    log::write(&e.to_string());
+                                }
+                            });
+                        }
                         (String::new(), false)
                     }
                     Some(command) => (text, command == cleanup::VoiceCommand::Send),
@@ -1123,14 +1217,31 @@ impl App {
                         seconds: self.clip_seconds,
                         words,
                         text: if self.active.keep_history { text.clone() } else { String::new() },
-                        app: self.target_app.clone(),
+                        app: self.target_app.clone().filter(|_| !self.note_mode),
                     });
                     self.last_text = text.clone();
                     self.tray.set_last(&text);
                 }
                 self.live_text = text.clone();
                 log::write(&format!("transcribed {} characters", text.chars().count()));
-                if self.t3_offers_choice() && !self.t3_picked && !text.is_empty() {
+                self.done_label = "PASTED";
+                self.last_undoable = !self.note_mode && self.active.insert_mode == InsertMode::Paste && !press_enter && !text.is_empty();
+                if self.note_mode {
+                    self.end_t3_choice();
+                    if !text.is_empty() {
+                        let path = crate::text::lab::notes_path(&self.active.lab);
+                        match crate::text::lab::append_note(&path, &text) {
+                            Ok(()) => {
+                                self.done_label = "NOTED";
+                                self.show_result_until = Some(Instant::now() + SHOW_RESULT);
+                            }
+                            Err(e) => {
+                                log::write(&format!("voice note: {e:#}"));
+                                notify("Couldn't save the note", &format!("{e:#}. \"Paste last dictation\" still has the text."));
+                            }
+                        }
+                    }
+                } else if self.t3_offers_choice() && !self.t3_picked && !text.is_empty() {
                     // No thread picked yet: nothing is sent until one is, or it is dropped.
                     log::write("waiting for a T3 thread to be picked");
                     self.t3_waiting = Some((text, Instant::now() + T3_PICK_TIMEOUT));
@@ -1147,6 +1258,97 @@ impl App {
         }
         if self.settings.unload_after_minutes == 0 {
             unload_models(&self.transcriber);
+        }
+    }
+
+    /// Lab "Try again, better": transcribes the last dictation again with a larger model.
+    fn try_again(&mut self) {
+        if !matches!(self.state, State::Idle) || self.t3_waiting.is_some() {
+            return;
+        }
+        let Some(last) = &self.last_audio else {
+            notify("Nothing to try again", "Dictate something first, then press the shortcut.");
+            return;
+        };
+        let Some(model) = better_model(&last.settings, &self.settings.lab.try_again_model) else {
+            notify("No larger model yet", "Download a larger model for this language on the Speech page.");
+            return;
+        };
+        log::write(&format!("trying again with {}", model.id));
+        self.active = last.settings.clone();
+        self.active.model_id = model.id;
+        self.target_app = last.target_app.clone();
+        let samples = last.samples.clone();
+        self.command_mode = false;
+        self.note_mode = false;
+        self.retrying = true;
+        self.recording_id = self.recording_id.wrapping_add(1);
+        self.state = State::Transcribing;
+        self.live_text = self.last_text.clone();
+        self.set_cancel_key(true);
+        self.tray.set_status(Status::Transcribing);
+        let (settings, transcriber, proxy, recording) = (self.active.clone(), self.transcriber.clone(), self.proxy.clone(), self.recording_id);
+        std::thread::spawn(move || {
+            power::set_priority(power::Priority::High);
+            let warm = crate::text::polish::warm_up(&settings, false, &settings.ai_style);
+            let trimmed = if settings.trim_silence { audio::trim_silence(&samples, settings.silence_level) } else { samples.to_vec() };
+            let result = finish(&settings, &transcriber, &[], &trimmed, false, None, warm, &proxy);
+            power::set_priority(power::Priority::Normal);
+            let _ = proxy.send_event(UserEvent::Transcribed { recording, result });
+        });
+    }
+
+    /// Swaps the last paste for the better text, or pastes it when you're in another program.
+    fn on_tried_again(&mut self, result: Result<Dictation>) {
+        let text = match result {
+            Ok(d) if self.active.drop_final_period => drop_final_period(&d.text),
+            Ok(d) => d.text,
+            Err(e) => {
+                log::write(&format!("try again: {e:#}"));
+                notify("Trying again failed", "Your first text is still there.");
+                String::new()
+            }
+        };
+        if !text.trim().is_empty() {
+            self.show_result_until = Some(Instant::now() + SHOW_RESULT);
+            self.live_text = text.clone();
+            if text == self.last_text {
+                self.done_label = "SAME TEXT";
+            } else {
+                self.done_label = "REPLACED";
+                let undo = self.last_undoable && crate::text::foreground::app_name() == self.target_app;
+                if !undo {
+                    self.done_label = "PASTED";
+                }
+                let mode = self.active.insert_mode;
+                log::write(&format!("try again: {} characters, {}", text.chars().count(), self.done_label.to_lowercase()));
+                self.last_undoable = mode == InsertMode::Paste;
+                self.last_text = text.clone();
+                self.tray.set_last(&text);
+                if std::env::var("ME_VOICE_NO_INSERT").as_deref() != Ok("1") {
+                    std::thread::spawn(move || {
+                        let undone = if undo { insert::undo() } else { Ok(()) };
+                        // Give the app a moment to take the old text out.
+                        std::thread::sleep(Duration::from_millis(if undo { 80 } else { 0 }));
+                        if let Err(e) = undone.and_then(|()| insert::insert(&text, mode, false)) {
+                            log::write(&format!("try again: {e:#}"));
+                        }
+                    });
+                }
+            }
+        }
+        if self.settings.unload_after_minutes == 0 {
+            unload_models(&self.transcriber);
+        }
+    }
+
+    /// Lab "Pause music": other apps are paused exactly as long as the microphone is open.
+    fn sync_music(&mut self) {
+        let listening = matches!(self.state, State::Starting { .. } | State::Recording { .. });
+        let pause = listening && self.active.lab.pause_music;
+        if pause != self.music_paused {
+            self.music_paused = pause;
+            crate::speech::music::set_paused(pause);
         }
     }
 
@@ -1245,6 +1447,7 @@ impl App {
         log::write("reply: listening");
         self.forced_profile = None;
         self.command_mode = false;
+        self.note_mode = false;
         self.force_t3 = false;
         self.started_by = self.dictation.map(|d| d.id());
         self.reply_to = Some(thread);
@@ -1318,6 +1521,7 @@ impl App {
         }
         let text = self.last_text.clone();
         let mode = self.settings.insert_mode;
+        self.last_undoable = false;
         std::thread::spawn(move || {
             if let Err(e) = insert::insert(&text, mode, false) {
                 log::write(&e.to_string());
@@ -1357,6 +1561,7 @@ impl App {
 
     fn unload_if_idle(&mut self) {
         if self.unload_deadline().is_some_and(|d| Instant::now() >= d) {
+            self.last_audio = None;
             if let Ok(mut t) = self.transcriber.try_lock() {
                 let models = t.take_models();
                 // Freeing a few hundred MB takes a moment.
@@ -1393,9 +1598,10 @@ impl App {
         } else {
             self.overlay = Overlay::open(target);
         }
-        let badge = self.active_profile.clone();
+        let badge = if self.note_mode { Some("Note".to_string()) } else { self.active_profile.clone() };
         if let Some(o) = self.overlay.as_mut() {
             o.set_badge(badge);
+            o.set_done_label(self.done_label);
             o.set_countdown(self.countdown);
             // Nothing is highlighted until a number key is pressed.
             if self.t3_new {
@@ -1635,6 +1841,34 @@ fn toggle_dnd() {
         }
         Err(e) => notify("Could not switch do not disturb", &e.to_string()),
     }
+}
+
+/// Lab "Read selection aloud": copies the selected text and reads it with the Kokoro voice.
+fn read_selection(voice: crate::settings::VoiceSettings) {
+    use crate::speech::tts;
+    if !tts::installed() {
+        notify("The voice isn't downloaded yet", "Download Kokoro on the Voice page first.");
+        return;
+    }
+    if crate::speech::dnd::is_on() {
+        notify("Do not disturb is on", "Switch it off to have text read aloud.");
+        return;
+    }
+    std::thread::spawn(move || {
+        use crate::text::speakable::{chunks, speakable};
+        let result = insert::copy_selection().and_then(|text| {
+            let pieces = chunks(&speakable(&text), 250);
+            if pieces.is_empty() {
+                notify("Nothing to read", "Select some text first, then press the shortcut.");
+                return Ok(());
+            }
+            tts::read_aloud(pieces, &voice)
+        });
+        if let Err(e) = result {
+            log::write(&format!("read aloud: {e:#}"));
+            notify("Couldn't read the text", &format!("{e:#}"));
+        }
+    });
 }
 
 fn notify(title: &str, body: &str) {

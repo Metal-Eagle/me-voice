@@ -66,6 +66,15 @@ A menu on the left with these pages:
 - **Speech**: microphone (or the system default), model, download status, language, the **live preview model**, and **Speed**: transcribe while you talk, low-power mode for slower computers, and CPU threads. If the chosen microphone is unplugged, the system default is used.
 - **Behaviour**: paste via clipboard (default) or type out; free memory after N minutes idle; beeps; start at login. With T3 Code installed, **Send to T3 Code as me** (on by default) starts messages sent to a T3 thread with `$me`, so the agent reads them as yours instead of as sent through T3's tools.
 - **Words**: add, edit and remove snippets right in the window; dictionary words (one per line); filler-word removal; spoken formatting.
+- **Lab**: experiments, all off by default. They may change or disappear; the ones people like move to a normal page.
+  - *Code words*: "camel case user name" becomes `userName` (also snake, kebab and Pascal case). A name ends at "end case", at punctuation, or at a word such as "and" or "then".
+  - *Quiet voice*: boosts soft speech before it is transcribed.
+  - *Voice notes*: a shortcut adds what you say to a Markdown file (default `me-voice notes.md` in Documents).
+  - *Read selection aloud*: a shortcut copies the selected text and reads it with the Kokoro voice (English). Press it again to stop.
+  - *Try again, better*: a shortcut transcribes the last dictation again with a larger model and replaces the pasted text. Press it before you type anything else. The audio stays in memory only.
+  - *Say the format*: pause, then end with "as an email", "as a list", "in English" or "in Dutch", or say "format as a list" without a pause. Needs a provider on the AI page.
+  - *Pause music* (Windows): pauses what other apps play while the microphone is open.
+  - *Give feedback* opens a new GitHub issue in your browser with the experiment, the me-voice version and the operating system filled in; you post it yourself.
 - **About**: version, plus buttons to open the models and settings folders.
 
 The window can be resized; on narrow widths each setting's control moves under its description. Click **Save** (or press **Ctrl+S**) to apply. A dictation already in progress keeps its profile and settings until it finishes; updated shortcuts are registered once it is idle.

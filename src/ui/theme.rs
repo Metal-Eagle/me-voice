@@ -375,6 +375,7 @@ pub enum Icon {
     Layers,
     Sparkle,
     Speaker,
+    Flask,
 }
 
 /// Coloured round badge with an icon (dashboard cards).
@@ -462,6 +463,12 @@ pub fn paint_icon(p: &egui::Painter, c: Pos2, icon: Icon, colour: Color32, s: f3
             p.add(egui::Shape::closed_line(vec![at(-8.0, -3.0), at(-4.0, -3.0), at(1.5, -7.0), at(1.5, 7.0), at(-4.0, 3.0), at(-8.0, 3.0)], stroke));
             p.add(egui::Shape::line(arc(1.0, 0.0, 4.5, -PI / 3.0, PI / 3.0), stroke));
             p.add(egui::Shape::line(arc(1.0, 0.0, 8.0, -PI / 3.0, PI / 3.0), stroke));
+        }
+        Icon::Flask => {
+            // A lab flask, a third full.
+            p.add(egui::Shape::closed_line(vec![at(-2.5, -8.0), at(-2.5, -2.5), at(-7.5, 7.5), at(7.5, 7.5), at(2.5, -2.5), at(2.5, -8.0)], stroke));
+            p.line_segment([at(-4.5, -8.0), at(4.5, -8.0)], stroke);
+            p.line_segment([at(-5.0, 2.5), at(5.0, 2.5)], stroke);
         }
         Icon::Layers => {
             // Three stacked diamonds.

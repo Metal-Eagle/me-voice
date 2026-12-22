@@ -124,6 +124,7 @@ impl SettingsApp {
             Capture::Dictation => self.edit.hotkey.clone(),
             Capture::Cancel => self.edit.cancel_key.clone(),
             Capture::Extra(i) => self.edit.extra_shortcuts.get(i).map(|e| e.hotkey.clone()).unwrap_or_default(),
+            Capture::Lab(action) => self.edit.lab.hotkey(action).to_string(),
         };
         let capturing = self.capturing == Some(which);
         let text = if capturing {
@@ -183,6 +184,7 @@ impl SettingsApp {
         let saved = match which {
             Capture::Dictation => Some(self.saved.hotkey.as_str()),
             Capture::Extra(i) => self.saved.extra_shortcuts.get(i).map(|e| e.hotkey.as_str()),
+            Capture::Lab(action) => Some(self.saved.lab.hotkey(action)),
             Capture::Cancel => None,
         };
         if which != Capture::Cancel && saved != Some(combo.as_str()) {
@@ -194,6 +196,7 @@ impl SettingsApp {
         match which {
             Capture::Dictation => self.edit.hotkey = combo,
             Capture::Cancel => self.edit.cancel_key = combo,
+            Capture::Lab(action) => self.edit.lab.set_hotkey(action, combo),
             Capture::Extra(i) => {
                 if let Some(extra) = self.edit.extra_shortcuts.get_mut(i) {
                     extra.hotkey = combo;

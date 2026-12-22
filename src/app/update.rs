@@ -113,6 +113,19 @@ pub fn releases_page() -> String {
     format!("https://github.com/{REPO}/releases/latest")
 }
 
+/// Link to a new GitHub issue with the title and text filled in; you still post it yourself.
+pub fn new_issue_page(title: &str, body: &str) -> String {
+    let encode = |s: &str| -> String {
+        s.bytes()
+            .map(|b| match b {
+                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+                _ => format!("%{b:02X}"),
+            })
+            .collect()
+    };
+    format!("https://github.com/{REPO}/issues/new?title={}&body={}", encode(title), encode(body))
+}
+
 fn agent() -> ureq::Agent {
     let config = ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(300))).build();
     ureq::Agent::new_with_config(config)
@@ -126,7 +139,13 @@ fn is_newer(candidate: &str, current: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_newer;
+    use super::{is_newer, new_issue_page};
+
+    #[test]
+    fn issue_link_is_encoded() {
+        let url = new_issue_page("Lab: A & B", "One\ntwo?");
+        assert!(url.ends_with("/issues/new?title=Lab%3A%20A%20%26%20B&body=One%0Atwo%3F"), "{url}");
+    }
 
     #[test]
     fn compares_versions_as_numbers() {

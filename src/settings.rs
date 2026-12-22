@@ -158,6 +158,81 @@ pub struct Settings {
     /// Start text sent to T3 Code with `$me `, so T3 doesn't tell the agent the message came
     /// through its tools instead of from you (T3 skips that note for `$word` messages).
     pub t3_send_as_me: bool,
+    /// Experiments on the Lab page.
+    #[serde(deserialize_with = "lab_or_default")]
+    pub lab: LabSettings,
+}
+
+/// The Lab page: experiments, all off until you switch them on. They come and go, so this
+/// section is read on its own: whatever is in it can never reset the other settings.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct LabSettings {
+    /// "camel case user name" becomes `userName`.
+    pub code_words: bool,
+    /// Boost soft speech before it is transcribed.
+    pub quiet_voice: bool,
+    /// End with "as an email", "as a list" or "in English" and the AI rewrites the text.
+    pub say_format: bool,
+    /// Pause what other apps play while you dictate.
+    pub pause_music: bool,
+    pub voice_notes: bool,
+    pub voice_notes_hotkey: String,
+    /// Markdown file for voice notes; empty = "me-voice notes.md" in Documents.
+    pub notes_file: String,
+    pub read_aloud: bool,
+    pub read_aloud_hotkey: String,
+    pub try_again: bool,
+    pub try_again_hotkey: String,
+    /// Model for "try again"; empty = the largest downloaded one.
+    pub try_again_model: String,
+}
+
+/// What a Lab shortcut does. Not a `ShortcutAction`: an action this version doesn't know would
+/// make the whole settings file unreadable, and experiments get removed again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LabAction {
+    VoiceNote,
+    ReadAloud,
+    TryAgain,
+}
+
+impl LabAction {
+    pub const ALL: [LabAction; 3] = [LabAction::VoiceNote, LabAction::ReadAloud, LabAction::TryAgain];
+}
+
+impl LabSettings {
+    pub fn hotkey(&self, action: LabAction) -> &str {
+        match action {
+            LabAction::VoiceNote => &self.voice_notes_hotkey,
+            LabAction::ReadAloud => &self.read_aloud_hotkey,
+            LabAction::TryAgain => &self.try_again_hotkey,
+        }
+    }
+
+    pub fn set_hotkey(&mut self, action: LabAction, hotkey: String) {
+        match action {
+            LabAction::VoiceNote => self.voice_notes_hotkey = hotkey,
+            LabAction::ReadAloud => self.read_aloud_hotkey = hotkey,
+            LabAction::TryAgain => self.try_again_hotkey = hotkey,
+        }
+    }
+
+    /// The shortcuts of the experiments that are on and have one.
+    pub fn shortcuts(&self) -> Vec<(String, LabAction)> {
+        let on = |action| match action {
+            LabAction::VoiceNote => self.voice_notes,
+            LabAction::ReadAloud => self.read_aloud,
+            LabAction::TryAgain => self.try_again,
+        };
+        let used = LabAction::ALL.into_iter().filter(|a| on(*a) && !self.hotkey(*a).is_empty());
+        used.map(|a| (self.hotkey(a).to_string(), a)).collect()
+    }
+}
+
+fn lab_or_default<'de, D: serde::Deserializer<'de>>(d: D) -> Result<LabSettings, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
 /// A named set of setting changes for some apps (see `profiles::effective`).
@@ -241,6 +316,7 @@ impl Default for Settings {
             context_clipboard: false,
             context_to_claude: false,
             t3_send_as_me: true,
+            lab: LabSettings::default(),
         }
     }
 }
@@ -351,6 +427,25 @@ mod tests {
         assert!(Settings::default().t3_send_as_me);
         assert!(serde_json::from_str::<Settings>("{\"hotkey\":\"F6\"}").unwrap().t3_send_as_me);
         assert!(!serde_json::from_str::<Settings>("{\"t3SendAsMe\":false}").unwrap().t3_send_as_me);
+    }
+
+    #[test]
+    fn lab_settings_never_reset_the_others() {
+        // An older file without a Lab, an experiment that is gone, and a value of the wrong type.
+        for lab in ["", ",\"lab\":{\"goneExperiment\":{\"a\":1},\"codeWords\":true}", ",\"lab\":{\"codeWords\":\"maybe\"}", ",\"lab\":7"] {
+            let s: Settings = serde_json::from_str(&format!("{{\"hotkey\":\"F6\"{lab}}}")).unwrap();
+            assert_eq!(s.hotkey, "F6");
+            assert_eq!(s.lab.code_words, lab.contains("gone"));
+        }
+    }
+
+    #[test]
+    fn lab_is_off_by_default_and_only_active_shortcuts_count() {
+        assert_eq!(Settings::default().lab, LabSettings::default());
+        let mut lab = LabSettings { read_aloud_hotkey: "F8".into(), try_again: true, ..Default::default() };
+        assert!(lab.shortcuts().is_empty());
+        lab.read_aloud = true;
+        assert_eq!(lab.shortcuts(), vec![("F8".to_string(), LabAction::ReadAloud)]);
     }
 
     #[test]

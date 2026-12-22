@@ -6,6 +6,7 @@ pub mod context;
 pub mod foreground;
 pub mod history;
 pub mod insert;
+pub mod lab;
 pub mod polish;
 pub mod profiles;
 pub mod speakable;
