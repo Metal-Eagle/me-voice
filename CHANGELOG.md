@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.9.1 - 2026-12-22
+
+- Fixed: downloading **Parakeet** failed with a checksum error, because its files on Hugging Face were replaced. me-voice now downloads a fixed version.
+- Removed: the two **Whisper large-v3 turbo** models. If you used one, choose another model on the Speech page; **Multilingual 244** is a fast choice for Dutch. The old model files stay on your disk until you delete them.
+
 ## 2.9.0 - 2026-12-22
 
 - New (Windows): **T3 Code** on the Lab page. Switched on, a **T3 Code** page appears in the menu with everything about T3 Code in one place. It is on by itself if you already dictate to T3 Code; off means no T3 shortcut, no updates and no T3 options.
