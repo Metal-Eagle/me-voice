@@ -329,7 +329,7 @@ pub(super) fn model_title(model: &Model) -> (String, String) {
     } else if model.id.ends_with("-39") {
         "Fastest, lightest"
     } else {
-        // What the list says between brackets: "Whisper large-v3 turbo (best for Dutch)".
+        // What the list says between brackets: "Whisper large (best for Dutch)".
         let note = model.name.split_once(" (").map_or("", |(_, rest)| rest.trim_end_matches(')'));
         let mut chars = note.chars();
         return (title, chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default());
@@ -351,7 +351,8 @@ mod tests {
         for (i, title) in titles.iter().enumerate() {
             assert!(!titles[..i].contains(title), "{title:?} is on two cards");
         }
-        assert!(titles.contains(&("Whisper large-v3 turbo".into(), "Best for Dutch".into())));
+        let bracketed = model(r#"{"id":"w","name":"Whisper large (best for Dutch)","url":"u","file":"w.bin","sha256":null,"languages":["nl"],"acft":false}"#);
+        assert_eq!(model_title(&bracketed), ("Whisper large".into(), "Best for Dutch".into()));
     }
 
     #[test]
