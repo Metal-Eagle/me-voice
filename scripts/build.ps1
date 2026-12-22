@@ -39,6 +39,9 @@ if ((Test-Path $clangCl) -and (Test-Path (Join-Path $ninjaDir 'ninja.exe'))) {
     # A newer MSVC STL can require a newer Clang than the installed LLVM (GitHub runners:
     # VS 18 STL wants Clang 22, LLVM is 20) and stops with STL1000; allow the mismatch.
     $cxxFlags = '/MD /O2 /Ob2 /EHsc /DNDEBUG /fp:fast -clang:-O3 -clang:-fno-finite-math-only /D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH'
+    # The Vulkan build compiles its shader generator as a separate CMake project, which
+    # doesn't get the flags above; CMake does read CXXFLAGS from the environment there.
+    $env:CXXFLAGS = (@($env:CXXFLAGS, '/D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH') | Where-Object { $_ }) -join ' '
     $env:GGML_LLAMAFILE = 'ON'
     # Not on CI: clang-cl with -march=native fails on runners with AVX-512 BF16 (ggml.c).
     if (-not $Installer -and -not $env:CI) {
