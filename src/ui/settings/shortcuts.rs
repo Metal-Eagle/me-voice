@@ -16,15 +16,12 @@ impl SettingsApp {
                 self.key_button(ui, Capture::Cancel);
             });
             setting_row(ui, "How it works", mode_description(self.edit.hotkey_mode), |ui| {
-                ui.horizontal(|ui| {
-                    for (mode, label) in [
-                        (HotkeyMode::HoldOrTap, "Hold or tap"),
-                        (HotkeyMode::HoldOnly, "Hold only"),
-                        (HotkeyMode::TapOnly, "Tap only"),
-                    ] {
-                        ui.selectable_value(&mut self.edit.hotkey_mode, mode, label);
-                    }
-                });
+                let modes = [
+                    (HotkeyMode::HoldOrTap, "Hold or tap".to_string()),
+                    (HotkeyMode::HoldOnly, "Hold only".to_string()),
+                    (HotkeyMode::TapOnly, "Tap only".to_string()),
+                ];
+                theme::segmented(ui, &mut self.edit.hotkey_mode, &modes);
             });
             if self.edit.hotkey_mode == HotkeyMode::HoldOrTap {
                 setting_row(ui, "Hold threshold", "Pressed shorter than this counts as a tap.", |ui| {
@@ -32,7 +29,6 @@ impl SettingsApp {
                 });
             }
         });
-        ui.add_space(22.0);
         theme::section_label(ui, "MORE SHORTCUTS");
         self.extra_shortcuts(ui);
     }
@@ -42,6 +38,7 @@ impl SettingsApp {
         let mut remove = None;
         group(ui, |ui| {
             if self.edit.extra_shortcuts.is_empty() {
+                ui.add_space(8.0);
                 ui.weak("Add a shortcut to dictate with a profile, to send a dictation to T3 Code, or to paste or fix your last dictation.");
                 ui.add_space(8.0);
             }
@@ -83,7 +80,7 @@ impl SettingsApp {
                     if let ShortcutAction::Dictate { profile } = &mut extra.action {
                         crate::ui::text_menu::add(ui, egui::TextEdit::singleline(profile).hint_text("Profile name").desired_width(140.0));
                     }
-                    if ui.small_button("×").on_hover_text("Remove this shortcut").clicked() {
+                    if theme::remove_button(ui).clicked() {
                         remove = Some(i);
                     }
                 });
@@ -100,6 +97,7 @@ impl SettingsApp {
                     action: ShortcutAction::Dictate { profile: String::new() },
                 });
             }
+            ui.add_space(8.0);
         });
         if let Some(i) = remove {
             self.edit.extra_shortcuts.remove(i);

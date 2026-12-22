@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.6.1 - 2026-12-22
+
+- Fixed (Windows): clicking the tray icon opens settings every time. The click also opened the right-click menu, which took the focus away; clicks right after closing settings were ignored; and a click could wait for the speech model to load.
+- New (Windows): settings opens on the screen where you clicked the tray icon, in the size you gave it.
+- Faster: the tray icon and shortcuts keep responding while the microphone opens, T3 Code's threads are looked up or a model loads. Dictating to T3 Code starts listening without waiting for the thread list.
+- Faster: the settings window reads your history and microphones after it has opened, and only draws the part of a long history you can see.
+- Fixed: Escape while a T3 dictation is being transcribed really drops it.
+- Tidier settings: labels line up with their controls, switches that are off are easy to see, and the two Whisper large-v3 turbo models say how they differ.
+
 ## 2.6.0 - 2026-12-21
 
 - Faster: your speech model is loaded when me-voice starts, so the first dictation no longer waits for it (about 0.3 s saved with Multilingual 244).

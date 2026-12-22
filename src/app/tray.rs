@@ -44,6 +44,9 @@ impl Tray {
         menu.append(&quit)?;
         let icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
+            // A left-click opens settings. With the menu popping up as well, the two fight
+            // over the focus and the settings window often stays behind.
+            .with_menu_on_left_click(!cfg!(windows))
             .with_tooltip(tooltip(Status::Idle))
             .with_icon(draw(Status::Idle))
             .build()?;

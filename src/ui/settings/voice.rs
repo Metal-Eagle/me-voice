@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::settings::{StopSound, VoiceSettings};
-use crate::speech::tts::{fill, installed, say, Line};
+use crate::speech::tts::{fill, say, Line};
 
 /// The moments that can be spoken, with their titles on the page.
 const LINES: [(Line, &str); 10] = [
@@ -86,7 +86,7 @@ impl SettingsApp {
     pub(super) fn voice_page(&mut self, ui: &mut egui::Ui) {
         page_header(ui, "Voice", "me-voice talks back: it tells you what's happening and you answer by voice. Everything runs on this PC.");
         let v = &mut self.edit.voice;
-        let is_installed = installed();
+        let is_installed = self.kokoro_installed;
 
         group(ui, |ui| {
             setting_row(ui, "Kokoro · Heart", "Kokoro-82M, full quality (fp32) · 310 MB · on this PC", |ui| {

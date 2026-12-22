@@ -38,7 +38,7 @@ Tray icon dot: orange = ready, red = listening, yellow = transcribing.
 
 While listening you hear a short rising beep and a small card appears at the top of the screen. Its top line shows the status (LISTENING, TRANSCRIBING, PASTED) with a live sound wave; below it are the words as they are recognised, then the final text for a moment after it's pasted. A falling beep means it stopped. The pill never takes focus, so the text still goes into your app, and clicks pass through it. Turn the beeps off under **Behaviour → Sounds**.
 
-Only one me-voice runs at a time: starting it again opens the settings window, and opening settings again brings the existing window to the front. (The settings window is its own small process that exists only while it's open; Quit closes it too.)
+Only one me-voice runs at a time: starting it again opens the settings window, and opening settings again brings the existing window to the front. On Windows it opens on the screen where you clicked. (The settings window is its own small process that exists only while it's open; Quit closes it too.)
 
 On first start, if the model isn't there yet, the settings window opens. Download it on the **Speech** page.
 
@@ -113,7 +113,7 @@ For development and speed testing; none of these are needed for normal use.
 | `ME_VOICE_THREADS` | Number of CPU threads |
 | `ME_VOICE_FLASH=1` | Flash attention (measured slower on CPU) |
 | `ME_VOICE_FALLBACK=1` | Whisper's temperature fallback (off: it re-decodes and stumbles) |
-| `ME_VOICE_SCREENSHOT` | Settings window only: save it to this `.bmp` file once it has drawn, then close (with `ME_VOICE_PAGE=speech` etc. to pick the page) |
+| `ME_VOICE_SCREENSHOT` | Settings window only: save it to this `.bmp` file once it has drawn, print how long drawing took, then close (with `ME_VOICE_PAGE=speech` etc. to pick the page) |
 
 ### Portable or test setup
 

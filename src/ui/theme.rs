@@ -59,6 +59,12 @@ pub fn sidebar_fill(ui: &egui::Ui) -> Color32 {
     palette(ui).sidebar
 }
 
+/// Track of a switch that is off: clearly visible on a card.
+pub fn switch_off_fill(ui: &egui::Ui) -> Color32 {
+    let p = palette(ui);
+    blend(p.widget, p.weak, 0.45)
+}
+
 fn palette(ui: &egui::Ui) -> &'static Palette {
     if ui.visuals().dark_mode { &DARK } else { &LIGHT }
 }
@@ -231,6 +237,33 @@ pub fn nav_item(ui: &mut egui::Ui, icon: Icon, label: &str, selected: bool) -> b
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     response.clicked()
+}
+
+/// One row of a list to pick from, as wide as the list: a name with a small line under it.
+/// Looks like the menu on the left. `selected` is `None` for a row that can't be picked.
+pub fn list_item(ui: &mut egui::Ui, title: &str, subtitle: &str, selected: Option<bool>) -> egui::Response {
+    const PAD: Vec2 = Vec2::new(10.0, 7.0);
+    let p = palette(ui);
+    let width = ui.available_width();
+    let wrap = Some(egui::TextWrapMode::Wrap);
+    let title = egui::WidgetText::from(RichText::new(title).family(semibold()).color(p.text))
+        .into_galley(ui, wrap, width - 2.0 * PAD.x, TextStyle::Body);
+    let subtitle = egui::WidgetText::from(RichText::new(subtitle).size(12.0).color(p.weak))
+        .into_galley(ui, wrap, width - 2.0 * PAD.x, TextStyle::Small);
+    let size = Vec2::new(width, title.size().y + subtitle.size().y + 1.0 + 2.0 * PAD.y);
+    let sense = if selected.is_some() { egui::Sense::click() } else { egui::Sense::hover() };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    let painter = ui.painter();
+    if selected == Some(true) {
+        painter.rect_filled(rect, 9.0, ACCENT.gamma_multiply(if ui.visuals().dark_mode { 0.22 } else { 0.14 }));
+    } else if selected.is_some() && response.hovered() {
+        painter.rect_filled(rect, 9.0, p.widget.gamma_multiply(0.7));
+    }
+    let at = rect.min + PAD;
+    let below = at + Vec2::new(0.0, title.size().y + 1.0);
+    painter.galley(at, title, p.text);
+    painter.galley(below, subtitle, p.weak);
+    if selected.is_some() { response.on_hover_cursor(egui::CursorIcon::PointingHand) } else { response }
 }
 
 /// A large card for picking one option (the models on the Speech page). The whole card is

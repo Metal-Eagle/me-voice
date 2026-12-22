@@ -71,6 +71,11 @@ impl Transcriber {
         self.loaded.clear();
     }
 
+    /// Takes the loaded models out, to be freed on another thread.
+    pub fn take_models(&mut self) -> impl Send + 'static {
+        std::mem::take(&mut self.loaded)
+    }
+
     /// Loads a model ahead of time (when you start talking), so the first
     /// transcription doesn't have to wait for it.
     pub fn preload(&mut self, model_path: &Path, engine: Engine) -> Result<()> {
@@ -131,6 +136,7 @@ fn load_whisper(model_path: &Path) -> Result<WhisperContext> {
     // Use GPU automatically when built with a GPU backend (Metal on macOS, Vulkan on Windows);
     // ME_VOICE_GPU=0 forces CPU (testing).
     ctx_params.use_gpu(env_flag("ME_VOICE_GPU", true));
+    ctx_params.gpu_device(gpu_device());
     // Flash attention: measured slower on CPU (1.53 s vs 1.27 s for 20 s of speech), so off.
     // ME_VOICE_FLASH=1 turns it on (testing; may help on GPU builds).
     ctx_params.flash_attn(env_flag("ME_VOICE_FLASH", false));
@@ -245,6 +251,35 @@ pub fn audio_ctx_for_standard(n_samples: usize) -> i32 {
     let raw = ((seconds * FRAMES_PER_SECOND).ceil() as i32 + NON_ACFT_AUDIO_CTX_MARGIN).max(NON_ACFT_AUDIO_CTX_MIN);
     // Round up to a multiple of 64 for SIMD-friendly attention dimensions.
     (((raw + 63) / 64) * 64).min(FULL_AUDIO_CTX)
+}
+
+/// Which GPU Whisper uses, counted the way whisper.cpp counts them (built-in and separate
+/// GPUs together). Laptops often have both, and the built-in one tends to be listed first,
+/// so this picks the first separate (discrete) GPU, falling back to the first GPU.
+/// `ME_VOICE_GPU_DEVICE` overrides it (testing).
+fn gpu_device() -> i32 {
+    if let Some(n) = std::env::var("ME_VOICE_GPU_DEVICE").ok().and_then(|v| v.parse::<i32>().ok()) {
+        return n.max(0);
+    }
+    // ggml's device registry, linked in through whisper.cpp; whisper-rs doesn't expose it.
+    unsafe extern "C" {
+        fn ggml_backend_dev_count() -> usize;
+        fn ggml_backend_dev_get(index: usize) -> *mut std::ffi::c_void;
+        fn ggml_backend_dev_type(device: *mut std::ffi::c_void) -> std::ffi::c_int;
+    }
+    const GPU: std::ffi::c_int = 1;
+    const IGPU: std::ffi::c_int = 2;
+    let mut index = 0;
+    unsafe {
+        for i in 0..ggml_backend_dev_count() {
+            match ggml_backend_dev_type(ggml_backend_dev_get(i)) {
+                GPU => return index,
+                IGPU => index += 1,
+                _ => {}
+            }
+        }
+    }
+    0
 }
 
 /// Reads an on/off switch from the environment (for speed testing); `default` otherwise.

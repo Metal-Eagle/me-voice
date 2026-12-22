@@ -215,3 +215,58 @@ pub(super) fn drop_final_period(text: &str) -> String {
         _ => text.to_string(),
     }
 }
+
+/// Unloads the models on their own thread: the lock is held for as long as a transcription
+/// or a model load runs, and the event loop must never wait for that.
+pub(super) fn unload_models(transcriber: &Arc<Mutex<Transcriber>>) {
+    let transcriber = transcriber.clone();
+    std::thread::spawn(move || transcriber.lock().unwrap().unload());
+}
+
+/// When the loaded models have been idle for `keep`. `None` when nothing is loaded. A busy
+/// speech engine isn't waited for: it is looked at again a second later.
+pub(super) fn idle_deadline(transcriber: &Mutex<Transcriber>, keep: Duration) -> Option<Instant> {
+    match transcriber.try_lock() {
+        Ok(t) => t.is_loaded().then(|| t.last_used + keep),
+        Err(_) => Some(Instant::now() + Duration::from_secs(1)),
+    }
+}
+
+/// The recent T3 Code threads and projects. Dictating inside T3 Code (`in_t3`): the thread
+/// shown there is picked already (added to the list when it isn't one of the recent ones).
+/// From another program nothing is picked until a number key, nor when T3's window won't say
+/// which thread it shows.
+pub(super) fn look_up_t3(in_t3: bool) -> T3Lookup {
+    // Asked first: it reads the window in front, which may change.
+    let id = in_t3.then(apps::shown_thread).flatten();
+    let (mut threads, projects) = apps::recent();
+    let shown = id.as_ref().and_then(|id| {
+        threads.iter().position(|t| t.id == *id).or_else(|| {
+            threads.insert(0, apps::thread(id)?);
+            threads.truncate(apps::RECENT_THREADS);
+            Some(0)
+        })
+    });
+    match &id {
+        Some(id) => log::write(&format!("T3 shows thread {id}: {}", if shown.is_some() { "picked" } else { "unknown" })),
+        None if in_t3 => log::write("T3 thread shown: unknown"),
+        None => {}
+    }
+    T3Lookup { threads, projects, shown }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_loop_does_not_wait_for_a_busy_speech_engine() {
+        let transcriber = Arc::new(Mutex::new(Transcriber::new()));
+        assert_eq!(idle_deadline(&transcriber, Duration::from_secs(300)), None);
+        // Held by this thread: waiting for it here would never return.
+        let busy = transcriber.lock().unwrap();
+        assert!(idle_deadline(&transcriber, Duration::from_secs(300)).is_some_and(|d| d > Instant::now()));
+        unload_models(&transcriber);
+        drop(busy);
+    }
+}

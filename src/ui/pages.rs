@@ -24,7 +24,15 @@ fn stat_card(ui: &mut egui::Ui, colour: Color32, icon: Icon, label: &str, value:
     });
 }
 
-pub fn dashboard(ui: &mut egui::Ui, stats: &Stats, typing_wpm: &mut u32) {
+pub fn dashboard(ui: &mut egui::Ui, view: &mut HistoryView, typing_wpm: &mut u32) {
+    if !view.loaded {
+        return;
+    }
+    // Worked out again only when something changed, not on every redraw.
+    if view.stats.as_ref().is_none_or(|(wpm, _)| wpm != typing_wpm) {
+        view.stats = Some((*typing_wpm, Stats::from(&view.entries, *typing_wpm)));
+    }
+    let Some((_, stats)) = &view.stats else { return };
     if stats.sessions == 0 {
         ui.heading("Dashboard");
         ui.add_space(8.0);
@@ -264,6 +272,22 @@ pub struct HistoryView {
     pub entries: Vec<Entry>,
     pub search: String,
     pub confirm_clear: bool,
+    /// The history has been read (at least once).
+    pub loaded: bool,
+    /// Dashboard numbers for `entries`, and the typing speed they were worked out with.
+    stats: Option<(u32, Stats)>,
+    /// Height of each card by its place in `entries`, and the width they were drawn at.
+    heights: std::collections::HashMap<usize, f32>,
+    drawn_width: f32,
+}
+
+impl HistoryView {
+    pub fn set_entries(&mut self, entries: Vec<Entry>) {
+        self.entries = entries;
+        self.loaded = true;
+        self.stats = None;
+        self.heights.clear();
+    }
 }
 
 pub fn history(ui: &mut egui::Ui, view: &mut HistoryView, keep_text: &mut bool) {
@@ -274,13 +298,13 @@ pub fn history(ui: &mut egui::Ui, view: &mut HistoryView, keep_text: &mut bool) 
     ui.horizontal(|ui| {
         crate::ui::text_menu::add(ui, egui::TextEdit::singleline(&mut view.search).hint_text("Search…").desired_width(240.0));
         if ui.button("Refresh").clicked() {
-            view.entries = history::load();
+            view.set_entries(history::load());
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if view.confirm_clear {
                 if ui.add(egui::Button::new(RichText::new("Yes, delete all").color(Color32::WHITE)).fill(RED)).clicked() {
                     history::clear();
-                    view.entries.clear();
+                    view.set_entries(Vec::new());
                     view.confirm_clear = false;
                 }
                 if ui.button("Keep").clicked() {
@@ -296,7 +320,11 @@ pub fn history(ui: &mut egui::Ui, view: &mut HistoryView, keep_text: &mut bool) 
 
     let needle = view.search.to_lowercase();
     let mut shown = 0;
-    for entry in view.entries.iter().rev() {
+    if view.drawn_width != ui.available_width() {
+        view.drawn_width = ui.available_width();
+        view.heights.clear();
+    }
+    for (i, entry) in view.entries.iter().enumerate().rev() {
         if !needle.is_empty() && !entry.text.to_lowercase().contains(&needle) {
             continue;
         }
@@ -304,6 +332,16 @@ pub fn history(ui: &mut egui::Ui, view: &mut HistoryView, keep_text: &mut bool) 
         if shown > 300 {
             ui.weak("Showing the latest 300 dictations.");
             break;
+        }
+        // A card that is scrolled out of view only keeps its place.
+        let top = ui.cursor().min;
+        if let Some(&height) = view.heights.get(&i) {
+            let place = egui::Rect::from_min_size(top, Vec2::new(ui.available_width(), height));
+            if !ui.is_rect_visible(place) {
+                ui.allocate_space(place.size());
+                ui.add_space(2.0);
+                continue;
+            }
         }
         card(ui, None, |ui| {
             ui.horizontal(|ui| {
@@ -329,9 +367,10 @@ pub fn history(ui: &mut egui::Ui, view: &mut HistoryView, keep_text: &mut bool) 
                 ui.add(egui::Label::new(&entry.text).wrap());
             }
         });
+        view.heights.insert(i, ui.min_rect().bottom() - top.y);
         ui.add_space(2.0);
     }
-    if shown == 0 {
+    if shown == 0 && view.loaded {
         ui.weak(if view.entries.is_empty() { "No dictations yet." } else { "Nothing matches your search." });
     }
 }

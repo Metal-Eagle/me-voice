@@ -23,7 +23,7 @@ impl SettingsApp {
         // The models as large cards: click anywhere on one to use it.
         let models = self.models.clone();
         if let Some(id) = self.select_when_ready.clone() {
-            if let Some(model) = models.iter().find(|m| m.id == id && m.is_downloaded()) {
+            if let Some(model) = models.iter().find(|m| m.id == id && self.downloaded.contains(&m.id)) {
                 self.select_model(model);
                 self.select_when_ready = None;
             } else if self.download.as_ref().is_some_and(|d| {
@@ -47,7 +47,7 @@ impl SettingsApp {
 
             let preview = self.models.iter().find(|m| m.id == self.edit.preview_model_id).cloned();
             setting_row(ui, "Live preview model", "A small model makes the live text fast and light. The pasted text still uses the model above.", |ui| {
-                if let Some(model) = preview.as_ref().filter(|m| !m.is_downloaded()) {
+                if let Some(model) = preview.as_ref().filter(|m| !self.downloaded.contains(&m.id)) {
                     self.download_status(ui, model);
                 }
                 egui::ComboBox::from_id_salt("preview-model")
@@ -120,9 +120,9 @@ impl SettingsApp {
             });
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                 ui.horizontal(|ui| {
-                    if self.select_when_ready.as_deref() == Some(model.id.as_str()) && !model.is_downloaded() {
+                    if self.select_when_ready.as_deref() == Some(model.id.as_str()) && !self.downloaded.contains(&model.id) {
                         self.download_status(ui, model);
-                    } else if selected && model.is_downloaded() {
+                    } else if selected && self.downloaded.contains(&model.id) {
                         ui.label(egui::RichText::new("●  In use").size(13.0).family(theme::semibold()).color(ACCENT));
                     } else {
                         self.download_status(ui, model);
@@ -136,7 +136,7 @@ impl SettingsApp {
             });
         });
         if response.clicked() {
-            if model.is_downloaded() {
+            if self.downloaded.contains(&model.id) {
                 self.select_when_ready = None;
                 self.select_model(model);
             } else if self.start_download(model) {
@@ -203,7 +203,7 @@ impl SettingsApp {
                 }
             }
         }
-        if model.is_downloaded() {
+        if self.downloaded.contains(&model.id) {
             ui.label(egui::RichText::new("●  Ready").size(13.0).color(OK));
         } else if ui
             .add_enabled(!busy, theme::primary_button("Download"))
@@ -329,7 +329,10 @@ pub(super) fn model_title(model: &Model) -> (String, String) {
     } else if model.id.ends_with("-39") {
         "Fastest, lightest"
     } else {
-        ""
+        // What the list says between brackets: "Whisper large-v3 turbo (best for Dutch)".
+        let note = model.name.split_once(" (").map_or("", |(_, rest)| rest.trim_end_matches(')'));
+        let mut chars = note.chars();
+        return (title, chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default());
     };
     (title, blurb.to_string())
 }
@@ -340,6 +343,15 @@ mod tests {
 
     fn model(json: &str) -> Model {
         serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn models_with_the_same_name_are_told_apart() {
+        let titles: Vec<_> = crate::speech::models::list().iter().map(model_title).collect();
+        for (i, title) in titles.iter().enumerate() {
+            assert!(!titles[..i].contains(title), "{title:?} is on two cards");
+        }
+        assert!(titles.contains(&("Whisper large-v3 turbo".into(), "Best for Dutch".into())));
     }
 
     #[test]

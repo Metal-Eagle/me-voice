@@ -23,17 +23,15 @@ impl SettingsApp {
     pub(super) fn profile_list(&mut self, ui: &mut egui::Ui) {
         group(ui, |ui| {
             ui.add_space(8.0);
-            ui.label(egui::RichText::new("Default").family(theme::semibold()));
-            ui.weak("Everything else");
-            ui.add_space(6.0);
+            ui.spacing_mut().item_spacing.y = 4.0;
+            theme::list_item(ui, "Default", "Everything else", None);
             for (i, profile) in self.edit.profiles.iter().enumerate() {
-                if ui.selectable_label(i == self.selected_profile, &profile.name).clicked() {
+                let apps = if profile.apps.is_empty() { "No apps yet".to_string() } else { profile.apps.join(", ") };
+                if theme::list_item(ui, &profile.name, &apps, Some(i == self.selected_profile)).clicked() {
                     self.selected_profile = i;
                 }
-                let apps = if profile.apps.is_empty() { "No apps yet".to_string() } else { profile.apps.join(", ") };
-                ui.add(egui::Label::new(egui::RichText::new(apps).weak().size(12.0)).wrap());
-                ui.add_space(6.0);
             }
+            ui.add_space(6.0);
             if ui.button("+ New profile").clicked() {
                 self.edit.profiles.push(Profile { name: "New profile".into(), ..Default::default() });
                 self.selected_profile = self.edit.profiles.len() - 1;
@@ -62,15 +60,17 @@ impl SettingsApp {
             ui.add_space(10.0);
             let apps = &mut self.edit.profiles[index].apps;
             let mut remove = None;
-            ui.horizontal_wrapped(|ui| {
-                for (i, app) in apps.iter().enumerate() {
-                    ui.label(app.as_str());
-                    if ui.small_button("×").on_hover_text("Remove").clicked() {
-                        remove = Some(i);
+            if !apps.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    for (i, app) in apps.iter().enumerate() {
+                        ui.label(app.as_str());
+                        if theme::remove_button(ui).clicked() {
+                            remove = Some(i);
+                        }
+                        ui.add_space(8.0);
                     }
-                    ui.add_space(8.0);
-                }
-            });
+                });
+            }
             if let Some(i) = remove {
                 apps.remove(i);
             }

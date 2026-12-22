@@ -16,22 +16,23 @@ impl SettingsApp {
             // The rest is two gaps and the remove column, which a grid keeps `interact_size.x` wide.
             let say_w = (width * 0.28).max(90.0);
             let text_w = (width - say_w - 56.0).max(60.0);
-            egui::Grid::new("snippets").num_columns(3).spacing([8.0, 8.0]).show(ui, |ui| {
-                for head in ["SAY", "INSERTS", ""] {
-                    ui.label(egui::RichText::new(head).weak().size(11.0));
-                }
-                ui.end_row();
-                for (i, (phrase, text)) in self.snippets.iter_mut().enumerate() {
-                    grid_edit(ui, say_w, egui::TextEdit::singleline(phrase).hint_text("my sign off"));
-                    grid_edit(ui, text_w, egui::TextEdit::multiline(text).hint_text("Kind regards,\nAlex").desired_rows(1));
-                    if theme::remove_button(ui).clicked() {
-                        remove = Some(i);
-                    }
-                    ui.end_row();
-                }
-            });
             if self.snippets.is_empty() {
                 ui.weak("No snippets yet.");
+            } else {
+                egui::Grid::new("snippets").num_columns(3).spacing([8.0, 8.0]).show(ui, |ui| {
+                    for head in ["SAY", "INSERTS", ""] {
+                        ui.label(egui::RichText::new(head).weak().size(11.0));
+                    }
+                    ui.end_row();
+                    for (i, (phrase, text)) in self.snippets.iter_mut().enumerate() {
+                        grid_edit(ui, say_w, egui::TextEdit::singleline(phrase).hint_text("my sign off"));
+                        grid_edit(ui, text_w, egui::TextEdit::multiline(text).hint_text("Kind regards,\nAlex").desired_rows(1));
+                        if theme::remove_button(ui).clicked() {
+                            remove = Some(i);
+                        }
+                        ui.end_row();
+                    }
+                });
             }
             if let Some(i) = remove {
                 self.snippets.remove(i);

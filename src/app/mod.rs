@@ -12,6 +12,7 @@ mod key_hook;
 pub mod log;
 pub mod login;
 pub mod power;
+pub mod settings_window;
 pub mod t3_watch;
 pub mod tray;
 pub mod update;
@@ -84,7 +85,11 @@ enum UserEvent {
     Menu(MenuEvent),
     Tray(tray_icon::TrayIconEvent),
     Ipc(Command),
-    Transcribed(Result<Dictation>),
+    /// The microphone is open (or could not be opened) for this recording.
+    Started { recording: u64, result: Result<Recording> },
+    /// T3 Code's recent threads, looked up while the dictation already runs.
+    T3Found { recording: u64, found: T3Lookup },
+    Transcribed { recording: u64, result: Result<Dictation> },
     /// The text went to the AI; the pill shows it.
     Polishing,
     /// Live (partial) transcription while still recording.
@@ -106,8 +111,18 @@ enum UpdateResult {
     Failed(String),
 }
 
+/// What the card offers when dictating to T3 Code.
+struct T3Lookup {
+    threads: Vec<apps::T3Thread>,
+    projects: Vec<apps::T3Project>,
+    /// Index in `threads` of the thread T3 Code is showing.
+    shown: Option<usize>,
+}
+
 enum State {
     Idle,
+    /// The microphone is being opened on its own thread. `stop`: already asked to stop.
+    Starting { pressed_at: Instant, latched: bool, stop: bool },
     /// `latched` = started with a tap, so the next press stops it.
     Recording { rec: Recording, pressed_at: Instant, latched: bool },
     Transcribing,
@@ -184,6 +199,10 @@ struct App {
     t3_project: usize,
     /// A number key was pressed this dictation; until then nothing is chosen and nothing is sent.
     t3_picked: bool,
+    /// The threads are still being looked up; nothing is sent before they are known.
+    t3_pending: bool,
+    /// A dictation that was done before the threads were known.
+    t3_held: Option<Result<Dictation>>,
     /// The text, done but not yet sent: waits for a number key until the deadline, then is dropped.
     t3_waiting: Option<(String, Instant)>,
     /// Number keys registered while dictating to T3, by hotkey id, with their number.
@@ -299,7 +318,7 @@ pub fn run() -> Result<()> {
             Event::UserEvent(UserEvent::HotKey(e)) => app.on_hotkey(e),
             Event::UserEvent(UserEvent::Menu(e)) => {
                 if e.id == *app.tray.settings.id() {
-                    open_settings();
+                    settings_window::open();
                 } else if e.id == *app.tray.paste_last.id() {
                     app.paste_last();
                 } else if e.id == *app.tray.fix_last.id() {
@@ -317,9 +336,12 @@ pub fn run() -> Result<()> {
                 button: tray_icon::MouseButton::Left,
                 button_state: tray_icon::MouseButtonState::Up,
                 ..
-            })) => open_settings(),
+            })) => settings_window::open(),
             Event::UserEvent(UserEvent::Ipc(cmd)) => app.on_ipc(cmd),
-            Event::UserEvent(UserEvent::Transcribed(result)) => app.on_transcribed(result),
+            Event::UserEvent(UserEvent::Started { recording, result }) => app.on_started(recording, result),
+            Event::UserEvent(UserEvent::T3Found { recording, found }) => app.on_t3_found(recording, found),
+            // A cancelled dictation is dropped.
+            Event::UserEvent(UserEvent::Transcribed { recording, result }) if recording == app.recording_id => app.on_transcribed(result),
             Event::UserEvent(UserEvent::Polishing) => app.polishing = true,
             Event::UserEvent(UserEvent::Update(result)) => app.on_update(result),
             Event::UserEvent(UserEvent::Watch(event)) => app.on_watch(event),
@@ -419,6 +441,8 @@ impl App {
             t3_new: false,
             t3_project: 0,
             t3_picked: false,
+            t3_pending: false,
+            t3_held: None,
             t3_waiting: None,
             digit_keys: HashMap::new(),
             context: None,
@@ -431,7 +455,7 @@ impl App {
         };
         app.register_hotkey();
         if !models::find(&app.settings.model_id).is_some_and(|m| m.is_downloaded()) {
-            open_settings();
+            settings_window::open();
         } else if app.settings.unload_after_minutes != 0 {
             // Warm up the speech model in the background at launch so the very first dictation
             // starts instantly with zero model-load wait.
@@ -596,12 +620,14 @@ impl App {
 
     /// Whether the card offers threads to pick, so a finished dictation waits for a pick.
     fn t3_offers_choice(&self) -> bool {
-        self.active.insert_mode == InsertMode::T3 && !(self.t3_threads.is_empty() && self.t3_projects.is_empty())
+        self.active.insert_mode == InsertMode::T3 && (self.t3_pending || !(self.t3_threads.is_empty() && self.t3_projects.is_empty()))
     }
 
     /// Done with picking: the number and Escape keys go back, and waiting text is dropped.
     fn end_t3_choice(&mut self) {
         self.t3_waiting = None;
+        self.t3_pending = false;
+        self.t3_held = None;
         self.set_cancel_key(false);
         self.set_digit_keys(false);
     }
@@ -674,10 +700,12 @@ impl App {
         }
         let stage = match &self.state {
             State::Idle => Stage::Idle,
+            State::Starting { pressed_at, latched, stop: false } => Stage::Recording { latched: *latched, held_for: pressed_at.elapsed() },
+            State::Starting { stop: true, .. } => Stage::Busy,
             State::Recording { pressed_at, latched, .. } => Stage::Recording { latched: *latched, held_for: pressed_at.elapsed() },
             State::Transcribing => Stage::Busy,
         };
-        let current = if matches!(self.state, State::Recording { .. }) { &self.active } else { &self.settings };
+        let current = if matches!(self.state, State::Starting { .. } | State::Recording { .. }) { &self.active } else { &self.settings };
         let threshold = Duration::from_millis(current.hold_threshold_ms);
         match decide(current.hotkey_mode, stage, e.state, threshold) {
             Step::Start => {
@@ -690,7 +718,7 @@ impl App {
             }
             Step::Stop => self.stop_recording(),
             Step::Latch => {
-                if let State::Recording { latched, .. } = &mut self.state {
+                if let State::Starting { latched, .. } | State::Recording { latched, .. } = &mut self.state {
                     *latched = true;
                 }
             }
@@ -708,7 +736,7 @@ impl App {
                     self.force_t3 = false;
                     self.start_recording(true);
                 }
-                State::Recording { .. } => self.stop_recording(),
+                State::Starting { .. } | State::Recording { .. } => self.stop_recording(),
                 State::Transcribing => {}
             },
             Command::Reload => {
@@ -719,7 +747,7 @@ impl App {
                 STILL_EVERY.store(voice.say_still_working_minutes, std::sync::atomic::Ordering::Relaxed);
                 std::thread::spawn(move || crate::speech::tts::warm_up(&voice));
                 if self.settings.model_id != old_model && matches!(self.state, State::Idle) {
-                    self.transcriber.lock().unwrap().unload();
+                    unload_models(&self.transcriber);
                 }
             }
             // Fully release the shortcut while the settings window captures a new one,
@@ -737,7 +765,7 @@ impl App {
                 self.settings = Settings::load();
                 self.hotkeys_dirty = true;
             }
-            Command::ShowSettings => open_settings(),
+            Command::ShowSettings => settings_window::open(),
             Command::Quit => self.quit_requested = true,
         }
     }
@@ -753,72 +781,106 @@ impl App {
             // T3 native only sends from T3 Code itself; a forced or mixed profile types elsewhere.
             self.active.insert_mode = InsertMode::Type;
         }
-        (self.t3_threads, self.t3_projects) = if self.active.insert_mode == InsertMode::T3 { apps::recent() } else { Default::default() };
+        self.end_t3_choice();
+        self.t3_threads.clear();
+        self.t3_projects.clear();
         self.t3_choice = 0;
         self.t3_new = false;
         self.t3_project = 0;
-        // Dictating inside T3 Code: the thread shown there is picked already (added to the list
-        // when it isn't one of the recent ones). From another program nothing is picked until a
-        // number key, nor when T3's window won't say which thread it shows.
         self.t3_picked = false;
-        if self.active.insert_mode == InsertMode::T3 && self.target_app.as_deref().is_some_and(apps::is_t3_code_exe) {
-            if let Some(id) = apps::shown_thread() {
-                let index = match self.t3_threads.iter().position(|t| t.id == id) {
-                    Some(i) => Some(i),
-                    None => apps::thread(&id).map(|t| {
-                        self.t3_threads.insert(0, t);
-                        self.t3_threads.truncate(apps::RECENT_THREADS);
-                        0
-                    }),
-                };
-                log::write(&format!("T3 shows thread {id}: {}", if index.is_some() { "picked" } else { "unknown" }));
-                if let Some(i) = index {
-                    self.t3_choice = i;
-                    self.t3_picked = true;
-                }
-            } else {
-                log::write("T3 thread shown: unknown");
-            }
-        }
-        self.t3_waiting = None;
         self.active_profile = profiles::matching(&self.settings, self.target_app.as_deref(), forced.as_deref()).map(|p| p.name.clone());
         let model_ready = models::find(&self.active.model_id).is_some_and(|m| m.is_downloaded());
         if !model_ready {
             log::write(&format!("model {} is not downloaded; opening settings", self.active.model_id));
-            open_settings();
+            settings_window::open();
             return;
         }
-        match audio::start(self.active.microphone.as_deref()) {
-            Ok(rec) => {
-                self.recording_id = self.recording_id.wrapping_add(1);
-                self.partial_running = false;
-                self.state = State::Recording { rec, pressed_at: Instant::now(), latched };
-                self.live_text.clear();
-                self.partial_seconds = 0.0;
-                self.partial_count = 0;
-                self.partial_interval = PARTIAL_EVERY_SECONDS;
-                self.chunks = Arc::new(Mutex::new(Vec::new()));
-                self.chunk_start = 0;
-                self.chunk_job = None;
-                self.context_value = None;
-                self.show_result_until = None;
-                self.polishing = false;
-                self.context = start_context(&self.active);
-                self.preload_models();
-                self.warm = Some(crate::text::polish::warm_up(&self.active, self.command_mode, &self.active.ai_style));
-                self.tray.set_status(Status::Recording);
-                self.set_cancel_key(true);
-                self.set_digit_keys(true);
-                // Low-power mode leaves the CPU to the speech model while you talk.
-                if self.active.sounds && !self.active.low_power {
-                    // Load Kokoro and render the lines while you talk, so they play instantly.
-                    let voice = self.active.voice.clone();
-                    std::thread::spawn(move || crate::speech::tts::warm_up(&voice));
-                    sound::play(Beep::Start);
+        // Opening the microphone and asking T3 Code can take seconds: both run next to the
+        // event loop, which stays free for the tray and the shortcuts.
+        self.recording_id = self.recording_id.wrapping_add(1);
+        self.state = State::Starting { pressed_at: Instant::now(), latched, stop: false };
+        self.show_result_until = None;
+        self.set_cancel_key(true);
+        let recording = self.recording_id;
+        let microphone = self.active.microphone.clone();
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let result = audio::start(microphone.as_deref());
+            let _ = proxy.send_event(UserEvent::Started { recording, result });
+        });
+        if self.active.insert_mode == InsertMode::T3 {
+            self.t3_pending = true;
+            let in_t3 = self.target_app.as_deref().is_some_and(apps::is_t3_code_exe);
+            let proxy = self.proxy.clone();
+            std::thread::spawn(move || {
+                let _ = proxy.send_event(UserEvent::T3Found { recording, found: look_up_t3(in_t3) });
+            });
+        }
+        self.preload_models();
+        self.context_value = None;
+        self.context = start_context(&self.active);
+        self.warm = Some(crate::text::polish::warm_up(&self.active, self.command_mode, &self.active.ai_style));
+    }
+
+    /// The microphone answered: listen, unless the dictation was cancelled meanwhile.
+    fn on_started(&mut self, recording: u64, result: Result<Recording>) {
+        let (pressed_at, latched, stop) = match &self.state {
+            State::Starting { pressed_at, latched, stop } if recording == self.recording_id => (*pressed_at, *latched, *stop),
+            _ => {
+                if let Ok(rec) = result {
+                    drop(rec.stop());
                 }
-                log::write("listening");
+                return;
             }
-            Err(e) => log::write(&format!("microphone: {e}")),
+        };
+        let rec = match result {
+            Ok(rec) => rec,
+            Err(e) => {
+                log::write(&format!("microphone: {e}"));
+                self.cancel_recording();
+                return;
+            }
+        };
+        self.partial_running = false;
+        self.state = State::Recording { rec, pressed_at, latched };
+        self.live_text.clear();
+        self.partial_seconds = 0.0;
+        self.partial_count = 0;
+        self.partial_interval = PARTIAL_EVERY_SECONDS;
+        self.chunks = Arc::new(Mutex::new(Vec::new()));
+        self.chunk_start = 0;
+        self.chunk_job = None;
+        self.polishing = false;
+        log::write(&format!("listening after {} ms", pressed_at.elapsed().as_millis()));
+        if stop {
+            self.stop_recording();
+            return;
+        }
+        self.tray.set_status(Status::Recording);
+        // Low-power mode leaves the CPU to the speech model while you talk.
+        if self.active.sounds && !self.active.low_power {
+            // Load Kokoro and render the lines while you talk, so they play instantly.
+            let voice = self.active.voice.clone();
+            std::thread::spawn(move || crate::speech::tts::warm_up(&voice));
+            sound::play(Beep::Start);
+        }
+    }
+
+    /// The T3 threads are known: offer them, and handle a dictation that was already done.
+    fn on_t3_found(&mut self, recording: u64, found: T3Lookup) {
+        if recording != self.recording_id || !self.t3_pending {
+            return;
+        }
+        self.t3_pending = false;
+        self.t3_threads = found.threads;
+        self.t3_projects = found.projects;
+        if let Some(i) = found.shown {
+            self.t3_choice = i;
+            self.t3_picked = true;
+        }
+        self.set_digit_keys(true);
+        if let Some(result) = self.t3_held.take() {
+            self.on_transcribed(result);
         }
     }
 
@@ -826,6 +888,9 @@ impl App {
         self.reply_to = None;
         self.warm = None;
         self.partial_abort.store(true, std::sync::atomic::Ordering::Relaxed);
+        // Whatever still arrives for this dictation is dropped.
+        self.recording_id = self.recording_id.wrapping_add(1);
+        self.polishing = false;
         if let State::Recording { rec, .. } = std::mem::replace(&mut self.state, State::Idle) {
             drop(rec.stop());
         }
@@ -834,6 +899,10 @@ impl App {
     }
 
     fn stop_recording(&mut self) {
+        if let State::Starting { stop, .. } = &mut self.state {
+            *stop = true;
+            return;
+        }
         let State::Recording { rec, .. } = std::mem::replace(&mut self.state, State::Transcribing) else {
             return;
         };
@@ -876,6 +945,7 @@ impl App {
         let settings = self.active.clone();
         let transcriber = self.transcriber.clone();
         let proxy = self.proxy.clone();
+        let recording = self.recording_id;
         let command_mode = self.command_mode;
         let context = match self.context_value.take() {
             // Already arrived while talking: hand it over through a fresh channel.
@@ -904,7 +974,7 @@ impl App {
                 pieces.len(),
                 started.elapsed().as_secs_f32()
             ));
-            let _ = proxy.send_event(UserEvent::Transcribed(result));
+            let _ = proxy.send_event(UserEvent::Transcribed { recording, result });
         });
     }
 
@@ -1011,6 +1081,11 @@ impl App {
     }
 
     fn on_transcribed(&mut self, result: Result<Dictation>) {
+        if self.t3_pending && self.reply_to.is_none() {
+            // Not sent before it is known which threads there are to send it to.
+            self.t3_held = Some(result);
+            return;
+        }
         self.state = State::Idle;
         self.polishing = false;
         self.tray.set_status(Status::Idle);
@@ -1071,7 +1146,7 @@ impl App {
             }
         }
         if self.settings.unload_after_minutes == 0 {
-            self.transcriber.lock().unwrap().unload();
+            unload_models(&self.transcriber);
         }
     }
 
@@ -1174,7 +1249,7 @@ impl App {
         self.started_by = self.dictation.map(|d| d.id());
         self.reply_to = Some(thread);
         self.start_recording(true);
-        if !matches!(self.state, State::Recording { .. }) {
+        if !matches!(self.state, State::Starting { .. }) {
             self.reply_to = None;
         }
     }
@@ -1277,13 +1352,16 @@ impl App {
         if minutes <= 0 || !matches!(self.state, State::Idle) {
             return None;
         }
-        let t = self.transcriber.lock().unwrap();
-        t.is_loaded().then(|| t.last_used + Duration::from_secs(minutes as u64 * 60))
+        idle_deadline(&self.transcriber, Duration::from_secs(minutes as u64 * 60))
     }
 
     fn unload_if_idle(&mut self) {
         if self.unload_deadline().is_some_and(|d| Instant::now() >= d) {
-            self.transcriber.lock().unwrap().unload();
+            if let Ok(mut t) = self.transcriber.try_lock() {
+                let models = t.take_models();
+                // Freeing a few hundred MB takes a moment.
+                std::thread::spawn(move || drop(models));
+            }
         }
     }
 
@@ -1302,7 +1380,7 @@ impl App {
                 (Phase::Choosing(left), vec![0.0; overlay::BARS])
             }
             State::Idle if showing_result => (Phase::Done, vec![0.0; overlay::BARS]),
-            State::Idle => {
+            State::Idle | State::Starting { .. } => {
                 if let Some(o) = self.overlay.as_mut() {
                     o.hide();
                 }
@@ -1563,61 +1641,6 @@ fn notify(title: &str, body: &str) {
     if let Err(e) = notify_rust::Notification::new().summary(title).body(body).appname("me-voice").show() {
         log::write(&format!("notification failed: {e}"));
     }
-}
-
-/// The settings window is a separate short-lived process, so it costs nothing once closed.
-/// If it's already open, the settings process brings its window to the front instead.
-/// An open window is brought to the front directly, and clicks while a new window is
-/// still starting are ignored, so a few quick clicks on the tray icon open one window.
-fn open_settings() {
-    static LAST_START: Mutex<Option<Instant>> = Mutex::new(None);
-    if focus_settings_window() {
-        return;
-    }
-    let mut last = LAST_START.lock().unwrap();
-    if last.is_some_and(|t| t.elapsed() < Duration::from_secs(3)) {
-        return;
-    }
-    *last = Some(Instant::now());
-    // The tray click gives this process the right to take the foreground; pass it on
-    // so the new window opens in front instead of behind other windows.
-    #[cfg(windows)]
-    unsafe {
-        windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
-            windows_sys::Win32::UI::WindowsAndMessaging::ASFW_ANY,
-        );
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        let mut cmd = std::process::Command::new(exe);
-        cmd.arg("settings");
-        if crate::settings::is_dev() {
-            cmd.arg("--dev");
-        }
-        let _ = cmd.spawn();
-    }
-}
-
-/// Restores and focuses the settings window if it is open. Returns whether it was found.
-#[cfg(windows)]
-fn focus_settings_window() -> bool {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE};
-    let title: Vec<u16> = crate::ui::settings::window_title().encode_utf16().chain([0]).collect();
-    unsafe {
-        let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
-        if hwnd.is_null() {
-            return false;
-        }
-        if IsIconic(hwnd) != 0 {
-            ShowWindow(hwnd, SW_RESTORE);
-        }
-        SetForegroundWindow(hwnd);
-    }
-    true
-}
-
-#[cfg(not(windows))]
-fn focus_settings_window() -> bool {
-    false
 }
 
 #[cfg(test)]

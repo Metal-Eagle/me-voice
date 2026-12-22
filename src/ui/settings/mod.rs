@@ -55,7 +55,22 @@ struct Download {
     error: Option<String>,
 }
 
+/// Read on another thread, so the window doesn't wait for it.
+enum Loaded {
+    History(Vec<crate::text::history::Entry>),
+    Microphones(Vec<String>),
+}
+
 struct SettingsApp {
+    /// What is still being read; `None` once everything has arrived.
+    loading: Option<std::sync::mpsc::Receiver<Loaded>>,
+    /// When the settings were opened, until the first frame is shown (for the log).
+    opened: Option<std::time::Instant>,
+    /// Ids of the models on this computer. Checked when a page opens or a download ends.
+    downloaded: std::collections::HashSet<String>,
+    kokoro_installed: bool,
+    /// Whether the last download was already finished in the previous frame.
+    download_done: bool,
     saved: Settings,
     edit: Settings,
     page: Page,
@@ -84,6 +99,8 @@ struct SettingsApp {
     /// Test switch `ME_VOICE_SCREENSHOT`: save the window to this .bmp file once it has settled, then close.
     screenshot: Option<std::path::PathBuf>,
     frames: u32,
+    /// How long drawing took in each frame until the screenshot.
+    draw_times: Vec<std::time::Duration>,
     /// Result of the AI page's Test button, filled in by a background thread.
     ai_test: Arc<Mutex<Option<String>>>,
     /// The About page's update check, filled in by a background thread.
@@ -114,6 +131,8 @@ use crate::ui::theme::{self, group, Icon, ACCENT, GREEN as OK, ORANGE, RED as ER
 
 /// Below this content width, setting rows stack the control under the label.
 const NARROW: f32 = 460.0;
+/// Space between a setting's title and its description.
+const LABEL_GAP: f32 = 2.0;
 /// Below this width the Profiles list sits above its editor instead of beside it.
 const WIDE: f32 = 560.0;
 /// Model cards on the Speech page: narrowest width before a column is dropped, height, gap.
@@ -133,6 +152,13 @@ pub fn run() -> Result<()> {
         let _ = ipc::send_to(&ipc::settings_socket(), Command::ShowSettings);
         return Ok(());
     };
+
+    let opened = std::time::Instant::now();
+    let (loaded, loading) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = loaded.send(Loaded::History(crate::text::history::load()));
+        let _ = loaded.send(Loaded::Microphones(crate::speech::audio::microphones()));
+    });
 
     // Reopen with the size and position it had last time.
     let window = crate::ui::window_state::WindowState::load();
@@ -167,18 +193,23 @@ pub fn run() -> Result<()> {
     let commands: Vec<(String, String)> = crate::text::cleanup::load_commands().into_iter().collect();
     let dictionary = crate::text::cleanup::load_dictionary().words.join("
 ");
-    let app = SettingsApp {
+    let mut app = SettingsApp {
+        loading: Some(loading),
+        opened: Some(opened),
+        downloaded: Default::default(),
+        kokoro_installed: false,
+        download_done: true,
         edit: saved.clone(),
         saved,
         page,
         models: models::list(),
-        microphones: crate::speech::audio::microphones(),
+        microphones: Vec::new(),
         capturing: None,
         shortcut_error: None,
         download: None,
         select_when_ready: None,
         window,
-        history: crate::ui::pages::HistoryView { entries: crate::text::history::load(), ..Default::default() },
+        history: Default::default(),
         saved_snippets: snippets.clone(),
         snippets,
         saved_commands: commands.clone(),
@@ -189,15 +220,18 @@ pub fn run() -> Result<()> {
         new_app: String::new(),
         screenshot: std::env::var_os("ME_VOICE_SCREENSHOT").map(Into::into),
         frames: 0,
+        draw_times: Vec::new(),
         ai_test: Arc::new(Mutex::new(None)),
         update: Arc::new(Mutex::new(UpdateState::NotChecked)),
         t3_installed: crate::app::apps::t3_code_installed(),
     };
+    app.check_downloads();
     let result = eframe::run_native(
         "me-voice settings",
         options,
         Box::new(|cc| {
             theme::apply(&cc.egui_ctx);
+            crate::app::settings_window::move_to_clicked_screen(cc);
             // Come to the front when someone opens settings again.
             let ctx = cc.egui_ctx.clone();
             let _ = ipc::listen_on(&ipc::settings_socket(), move |cmd| {
@@ -220,8 +254,27 @@ pub fn run() -> Result<()> {
 }
 
 impl eframe::App for SettingsApp {
+    /// Everything is saved by now. Leaving here skips the graphics driver's slow clean-up,
+    /// so settings can be opened again right away.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Never leave the main app's shortcut paused.
+        let _ = ipc::send(Command::ResumeHotkey);
+        std::process::exit(0);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let started = std::time::Instant::now();
+        self.draw(ui, frame);
+        if self.screenshot.is_some() {
+            self.draw_times.push(started.elapsed());
+        }
+    }
+}
+
+impl SettingsApp {
+    fn draw(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         crate::ui::text_menu::show_pending(ui.ctx(), frame);
+        self.receive_loaded(ui.ctx());
         if self.capturing.is_some() {
             // Keys pressed in another app never reach this window, so stop waiting for them.
             if ui.ctx().input(|i| i.focused) {
@@ -278,8 +331,10 @@ impl eframe::App for SettingsApp {
                     if page != self.page {
                         self.cancel_capture();
                     }
-                    if page == Page::History || page == Page::Dashboard {
-                        self.history.entries = crate::text::history::load();
+                    match page {
+                        Page::History | Page::Dashboard => self.history.set_entries(crate::text::history::load()),
+                        Page::Speech | Page::Voice => self.check_downloads(),
+                        _ => {}
                     }
                     self.page = page;
                 }
@@ -322,10 +377,7 @@ impl eframe::App for SettingsApp {
                     ui.vertical(|ui| {
                         ui.set_width(width);
                         match self.page {
-                            Page::Dashboard => {
-                                let stats = crate::text::history::Stats::from(&self.history.entries, self.edit.typing_wpm);
-                                crate::ui::pages::dashboard(ui, &stats, &mut self.edit.typing_wpm);
-                            }
+                            Page::Dashboard => crate::ui::pages::dashboard(ui, &mut self.history, &mut self.edit.typing_wpm),
                             Page::History => crate::ui::pages::history(ui, &mut self.history, &mut self.edit.keep_history),
                             Page::Shortcut => self.shortcut_page(ui),
                             Page::Speech => self.speech_page(ui),
@@ -388,30 +440,71 @@ fn setting_row(ui: &mut egui::Ui, title: &str, description: &str, control: impl 
         }
     };
     if ui.available_width() >= NARROW {
+        let label_width = ui.available_width() * 0.48;
+        // The row centres its parts, so it has to know up front how tall the text is.
+        let height = |ui: &egui::Ui, text: egui::RichText| {
+            egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Wrap), label_width, egui::TextStyle::Body).size().y
+        };
+        let mut label_height = height(ui, egui::RichText::new(title).family(theme::semibold()));
+        if !description.is_empty() {
+            label_height += LABEL_GAP + height(ui, egui::RichText::new(description).size(13.0));
+        }
         ui.horizontal(|ui| {
-            let label_width = ui.available_width() * 0.48;
-            ui.allocate_ui_with_layout(egui::vec2(label_width, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+            ui.allocate_ui_with_layout(egui::vec2(label_width, label_height), egui::Layout::top_down(egui::Align::Min), |ui| {
                 ui.set_width(label_width);
-                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.spacing_mut().item_spacing.y = LABEL_GAP;
                 labels(ui);
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), control);
         });
     } else {
-        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.spacing_mut().item_spacing.y = LABEL_GAP;
         labels(ui);
         ui.add_space(6.0);
         ui.horizontal(control);
     }
-    ui.add_space(10.0);
+    ui.add_space(4.0);
 }
 
 impl SettingsApp {
-    /// Saves size and position whenever they change (not while the mouse is still dragging).
+    /// Takes in what the other threads have read or downloaded since the last frame.
+    fn receive_loaded(&mut self, ctx: &egui::Context) {
+        use std::sync::mpsc::TryRecvError;
+        if ctx.cumulative_pass_nr() > 0 {
+            if let Some(opened) = self.opened.take() {
+                crate::app::log::write(&format!("settings: window shown in {} ms", opened.elapsed().as_millis()));
+            }
+        }
+        while let Some(loading) = &self.loading {
+            match loading.try_recv() {
+                Ok(Loaded::History(entries)) => self.history.set_entries(entries),
+                Ok(Loaded::Microphones(names)) => self.microphones = names,
+                Err(TryRecvError::Disconnected) => self.loading = None,
+                Err(TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(30));
+                    break;
+                }
+            }
+        }
+        let done = self.download.as_ref().is_none_or(|d| d.lock().unwrap().finished);
+        if done && !self.download_done {
+            self.check_downloads();
+        }
+        self.download_done = done;
+    }
+
+    /// Looks on disk which models are there.
+    fn check_downloads(&mut self) {
+        self.downloaded = self.models.iter().filter(|m| m.is_downloaded()).map(|m| m.id.clone()).collect();
+        self.kokoro_installed = crate::speech::tts::installed();
+    }
+
     fn take_screenshot(&mut self, ctx: &egui::Context) {
         let Some(path) = &self.screenshot else { return };
         self.frames += 1;
         if self.frames == 10 {
+            self.draw_times.sort();
+            eprintln!("page drawn in {:.2} ms (median)", self.draw_times[self.draw_times.len() / 2].as_secs_f32() * 1000.0);
             let (path, done) = (path.clone(), ctx.clone());
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |image| {
                 if let Err(e) = save_bmp(&path, &image) {
@@ -424,6 +517,7 @@ impl SettingsApp {
         ctx.request_repaint();
     }
 
+    /// Saves size and position whenever they change (not while the mouse is still dragging).
     fn remember_window(&mut self, ctx: &egui::Context) {
         if ctx.input(|i| i.pointer.any_down()) {
             return;
@@ -503,7 +597,7 @@ fn toggle(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
         response.mark_changed();
     }
     let t = ui.ctx().animate_bool(response.id, *on);
-    let off = ui.visuals().widgets.inactive.bg_fill;
+    let off = theme::switch_off_fill(ui);
     let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t) as u8;
     let fill = egui::Color32::from_rgb(mix(off.r(), ACCENT.r()), mix(off.g(), ACCENT.g()), mix(off.b(), ACCENT.b()));
     let radius = rect.height() / 2.0;
