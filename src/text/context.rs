@@ -241,6 +241,65 @@ fn focused_text() -> String {
     String::new()
 }
 
+/// Most selected text sent along with a dictation to T3 Code.
+const MAX_SELECTION_CHARS: usize = 8000;
+
+/// The selected text in the program in front, empty when nothing is selected or the program
+/// doesn't tell. No keys are pressed: Ctrl+C would stop a running command in a terminal.
+#[cfg(windows)]
+pub fn selected_text() -> String {
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+    unsafe {
+        let initialised = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        // Chromium only starts telling about its page once asked, so the first try can be empty.
+        let read = || std::panic::catch_unwind(|| read_selection()).ok().flatten();
+        let text = read().or_else(|| {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            read()
+        });
+        let text = text.unwrap_or_default();
+        if initialised {
+            CoUninitialize();
+        }
+        cut_start(text.trim(), MAX_SELECTION_CHARS)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn selected_text() -> String {
+    String::new()
+}
+
+/// Must run on a COM-initialised thread.
+#[cfg(windows)]
+unsafe fn read_selection() -> Option<String> {
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation, IUIAutomationTextPattern, UIA_TextPatternId};
+    unsafe {
+        let automation: IUIAutomation =
+            CoCreateInstance(&CUIAutomation, None::<&windows::core::IUnknown>, CLSCTX_INPROC_SERVER).ok()?;
+        let mut element = automation.GetFocusedElement().ok()?;
+        if element.CurrentIsPassword().ok()?.as_bool() {
+            return None;
+        }
+        // A focused button or link doesn't know the selection; the page around it does.
+        let parents = automation.ControlViewWalker().ok()?;
+        let mut pattern = element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).ok();
+        for _ in 0..12 {
+            if pattern.is_some() {
+                break;
+            }
+            element = parents.GetParentElement(&element).ok()?;
+            pattern = element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).ok();
+        }
+        let selection = pattern?.GetSelection().ok()?;
+        if selection.Length().ok()? == 0 {
+            return None;
+        }
+        Some(selection.GetElement(0).ok()?.GetText(-1).ok()?.to_string())
+    }
+}
+
 /// Reads the focused element through UI Automation. Must run on a COM-initialised thread.
 #[cfg(windows)]
 unsafe fn read_focused() -> Option<String> {

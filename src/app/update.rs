@@ -115,15 +115,16 @@ pub fn releases_page() -> String {
 
 /// Link to a new GitHub issue with the title and text filled in; you still post it yourself.
 pub fn new_issue_page(title: &str, body: &str) -> String {
-    let encode = |s: &str| -> String {
-        s.bytes()
-            .map(|b| match b {
-                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
-                _ => format!("%{b:02X}"),
-            })
-            .collect()
-    };
-    format!("https://github.com/{REPO}/issues/new?title={}&body={}", encode(title), encode(body))
+    format!("https://github.com/{REPO}/issues/new?title={}&body={}", url_encode(title), url_encode(body))
+}
+
+pub fn url_encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
 }
 
 fn agent() -> ureq::Agent {

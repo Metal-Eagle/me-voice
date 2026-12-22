@@ -186,6 +186,62 @@ pub struct LabSettings {
     pub try_again_hotkey: String,
     /// Model for "try again"; empty = the largest downloaded one.
     pub try_again_model: String,
+    pub t3: T3Settings,
+}
+
+/// The T3 Code page, behind its own switch on the Lab page. Every extra can be switched off.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct T3Settings {
+    /// `None` = never chosen: `Settings::load` then switches it on when T3 Code is already in use.
+    pub on: Option<bool>,
+    /// Report on every thread, not only the ones you sent something to. Reads T3's database all day.
+    pub follow_all: bool,
+    /// Read out the options of a question and take "option two" as the answer.
+    pub read_options: bool,
+    /// "To Webshop: ..." picks the project or thread by name.
+    pub say_where: bool,
+    /// Send the selected text along.
+    pub take_selection: bool,
+    /// "New chat in a worktree", "new chat with opus", "new chat in Webshop".
+    pub chat_options: bool,
+    /// "What did I miss" is answered instead of sent.
+    pub briefing: bool,
+    /// Wait three seconds before sending; the cancel key stops it.
+    pub cancel_window: bool,
+    /// Show the usage limits and warn when one is nearly used up.
+    pub usage: bool,
+    /// "Hold on, ..." reaches a running agent right away instead of as its next turn.
+    pub steer: bool,
+    /// "To all: ..." goes to every thread that is working.
+    pub send_to_all: bool,
+    /// Offer threads on linked machines (needs the connection to T3 Code).
+    pub machines: bool,
+}
+
+impl Default for T3Settings {
+    fn default() -> Self {
+        Self {
+            on: None,
+            follow_all: false,
+            read_options: true,
+            say_where: true,
+            take_selection: true,
+            chat_options: true,
+            briefing: true,
+            cancel_window: true,
+            usage: true,
+            steer: true,
+            send_to_all: true,
+            machines: true,
+        }
+    }
+}
+
+impl T3Settings {
+    pub fn is_on(&self) -> bool {
+        self.on == Some(true)
+    }
 }
 
 /// What a Lab shortcut does. Not a `ShortcutAction`: an action this version doesn't know would
@@ -406,8 +462,19 @@ impl Settings {
     pub fn load() -> Self {
         fs::read_to_string(settings_path())
             .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
+            .and_then(|s| serde_json::from_str::<Settings>(&s).ok())
             .unwrap_or_default()
+            .with_t3_choice()
+    }
+
+    /// Whoever already sends dictations to T3 Code keeps that after the update that put T3 Code
+    /// behind a switch.
+    fn with_t3_choice(mut self) -> Self {
+        let in_use = cfg!(windows)
+            && (self.extra_shortcuts.iter().any(|e| e.action == ShortcutAction::DictateToT3)
+                || self.profiles.iter().any(|p| p.overrides.insert_mode == Some(InsertMode::T3)));
+        self.lab.t3.on.get_or_insert(in_use);
+        self
     }
 
     pub fn save(&self) -> Result<()> {
@@ -446,6 +513,25 @@ mod tests {
         assert!(lab.shortcuts().is_empty());
         lab.read_aloud = true;
         assert_eq!(lab.shortcuts(), vec![("F8".to_string(), LabAction::ReadAloud)]);
+    }
+
+    #[test]
+    fn t3_code_is_on_only_for_who_already_uses_it() {
+        let on = |json: &str| serde_json::from_str::<Settings>(json).unwrap().with_t3_choice().lab.t3.is_on();
+        assert!(!on("{}"));
+        let shortcut = "\"extraShortcuts\":[{\"hotkey\":\"F6\",\"action\":{\"type\":\"dictateToT3\"}}]";
+        assert_eq!(on(&format!("{{{shortcut}}}")), cfg!(windows));
+        assert_eq!(on("{\"profiles\":[{\"name\":\"T3\",\"overrides\":{\"insertMode\":\"t3\"}}]}"), cfg!(windows));
+        // Your own choice always wins.
+        assert!(!on(&format!("{{{shortcut},\"lab\":{{\"t3\":{{\"on\":false}}}}}}")));
+        assert!(on("{\"lab\":{\"t3\":{\"on\":true}}}"));
+    }
+
+    #[test]
+    fn t3_extras_are_on_but_following_everything_is_not() {
+        let t3 = serde_json::from_str::<Settings>("{\"lab\":{\"t3\":{\"steer\":false}}}").unwrap().lab.t3;
+        assert!(!t3.steer && t3.say_where && t3.briefing && t3.cancel_window);
+        assert!(!t3.follow_all);
     }
 
     #[test]

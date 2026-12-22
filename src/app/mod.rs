@@ -13,11 +13,14 @@ pub mod log;
 pub mod login;
 pub mod power;
 pub mod settings_window;
+pub mod t3_mcp;
+pub mod t3_usage;
 pub mod t3_watch;
 pub mod tray;
 pub mod update;
 
 mod dictation;
+mod t3_flow;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -74,8 +77,6 @@ const CHUNK_MAX_SECONDS: usize = 18;
 const CHUNK_PROMPT_CHARS: usize = 200;
 /// How long the final text stays in the pill after pasting.
 const SHOW_RESULT: Duration = Duration::from_millis(1800);
-/// How long a finished T3 dictation waits for a thread to be picked before it is dropped.
-const T3_PICK_TIMEOUT: Duration = Duration::from_secs(30);
 /// First automatic update check after start, then every `UPDATE_EVERY`.
 const UPDATE_FIRST: Duration = Duration::from_secs(60);
 const UPDATE_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
@@ -89,6 +90,10 @@ enum UserEvent {
     Started { recording: u64, result: Result<Recording> },
     /// T3 Code's recent threads, looked up while the dictation already runs.
     T3Found { recording: u64, found: T3Lookup },
+    /// Recent threads on linked machines, which take longer to look up.
+    T3Elsewhere { recording: u64, threads: Vec<apps::T3Thread> },
+    /// The agent's last message in a thread, asked for with "read it".
+    T3Answer { thread: String, text: Option<String> },
     Transcribed { recording: u64, result: Result<Dictation> },
     /// The text went to the AI; the pill shows it.
     Polishing,
@@ -117,6 +122,10 @@ struct T3Lookup {
     projects: Vec<apps::T3Project>,
     /// Index in `threads` of the thread T3 Code is showing.
     shown: Option<usize>,
+    /// Everything that can be named in a dictation.
+    places: crate::text::t3_route::Places,
+    /// The text selected when the dictation started.
+    selection: String,
 }
 
 enum State {
@@ -224,7 +233,17 @@ struct App {
     /// A dictation that was done before the threads were known.
     t3_held: Option<Result<Dictation>>,
     /// The text, done but not yet sent: waits for a number key until the deadline, then is dropped.
-    t3_waiting: Option<(String, Instant)>,
+    t3_waiting: Option<(crate::text::t3_route::Route, Instant)>,
+    /// Threads, projects and models that can be named in this dictation.
+    t3_places: crate::text::t3_route::Places,
+    /// Selected text that goes along with this dictation.
+    t3_selection: String,
+    /// Sent at this moment, unless the cancel key is pressed first.
+    t3_sending: Option<(t3_flow::Outgoing, Instant)>,
+    /// Where the last message goes, for the card; `true` for a new thread.
+    t3_rows: Option<(Vec<String>, bool)>,
+    /// Open questions that were read out, by thread id.
+    asking: HashMap<String, t3_flow::Asking>,
     /// Number keys registered while dictating to T3, by hotkey id, with their number.
     digit_keys: HashMap<u32, (HotKey, usize)>,
     /// Screen context read when the dictation started, arriving from a background thread.
@@ -360,6 +379,8 @@ pub fn run() -> Result<()> {
             Event::UserEvent(UserEvent::Ipc(cmd)) => app.on_ipc(cmd),
             Event::UserEvent(UserEvent::Started { recording, result }) => app.on_started(recording, result),
             Event::UserEvent(UserEvent::T3Found { recording, found }) => app.on_t3_found(recording, found),
+            Event::UserEvent(UserEvent::T3Elsewhere { recording, threads }) => app.on_t3_elsewhere(recording, threads),
+            Event::UserEvent(UserEvent::T3Answer { thread, text }) => app.on_t3_answer(thread, text),
             // A cancelled dictation is dropped.
             Event::UserEvent(UserEvent::Transcribed { recording, result }) if recording == app.recording_id => app.on_transcribed(result),
             Event::UserEvent(UserEvent::Polishing) => app.polishing = true,
@@ -379,7 +400,7 @@ pub fn run() -> Result<()> {
         if app.settings.auto_update && Instant::now() >= app.next_update_check {
             app.check_for_update(false);
         }
-        if app.pending_install.is_some() && matches!(app.state, State::Idle) {
+        if app.pending_install.is_some() && matches!(app.state, State::Idle) && app.t3_sending.is_none() {
             app.install_update();
         }
         if app.quit_requested {
@@ -477,6 +498,11 @@ impl App {
             t3_pending: false,
             t3_held: None,
             t3_waiting: None,
+            t3_places: Default::default(),
+            t3_selection: String::new(),
+            t3_sending: None,
+            t3_rows: None,
+            asking: HashMap::new(),
             digit_keys: HashMap::new(),
             context: None,
             polishing: false,
@@ -487,6 +513,7 @@ impl App {
             pending_install: None,
         };
         app.register_hotkey();
+        app.sync_t3();
         if !models::find(&app.settings.model_id).is_some_and(|m| m.is_downloaded()) {
             settings_window::open();
         } else if app.settings.unload_after_minutes != 0 {
@@ -525,6 +552,9 @@ impl App {
             Err(e) => log::write(&format!("invalid shortcut {}: {e}", self.settings.hotkey)),
         }
         for extra in self.settings.extra_shortcuts.clone() {
+            if extra.action == ShortcutAction::DictateToT3 && !self.settings.lab.t3.is_on() {
+                continue;
+            }
             match extra.hotkey.parse::<HotKey>() {
                 Ok(hk) => match self.hotkeys.register(hk) {
                     Ok(()) => {
@@ -638,68 +668,10 @@ impl App {
         }
     }
 
-    /// A number key while dictating to T3: 0 toggles a new thread, 1 and up pick a row.
-    fn pick_t3(&mut self, n: usize) {
-        if n == 0 {
-            self.t3_new = !self.t3_new && !self.t3_projects.is_empty();
-            if self.t3_new {
-                // Start in the project of the thread that was picked.
-                let project = self.t3_threads.get(self.t3_choice).map(|t| t.project.as_str());
-                self.t3_project = self.t3_projects.iter().position(|p| Some(p.id.as_str()) == project).unwrap_or(0);
-            }
-        } else if self.t3_new && n <= self.t3_projects.len() {
-            self.t3_project = n - 1;
-            self.t3_picked = true;
-        } else if !self.t3_new && n <= self.t3_threads.len() {
-            self.t3_choice = n - 1;
-            self.t3_picked = true;
-        }
-        if self.t3_picked {
-            if let Some((text, _)) = self.t3_waiting.take() {
-                log::write("T3 thread picked: sending");
-                let target = self.t3_target();
-                self.end_t3_choice();
-                self.show_result_until = Some(Instant::now() + SHOW_RESULT);
-                send_text(text, InsertMode::T3, false, target, self.active.voice.clone());
-            }
-        }
-    }
-
-    /// Whether the card offers threads to pick, so a finished dictation waits for a pick.
-    fn t3_offers_choice(&self) -> bool {
-        self.active.insert_mode == InsertMode::T3 && (self.t3_pending || !(self.t3_threads.is_empty() && self.t3_projects.is_empty()))
-    }
-
-    /// Done with picking: the number and Escape keys go back, and waiting text is dropped.
-    fn end_t3_choice(&mut self) {
-        self.t3_waiting = None;
-        self.t3_pending = false;
-        self.t3_held = None;
-        self.set_cancel_key(false);
-        self.set_digit_keys(false);
-    }
-
-    /// Drops a finished T3 dictation nobody picked a thread for in time. Runs on the frame tick.
-    fn check_t3_timeout(&mut self) {
-        if self.t3_waiting.as_ref().is_some_and(|(_, deadline)| Instant::now() >= *deadline) {
-            log::write("no T3 thread picked: dropped the dictation");
-            self.end_t3_choice();
-        }
-    }
-
-    /// Where the current T3 dictation goes, as picked on the card.
-    fn t3_target(&self) -> Option<apps::T3Target> {
-        if self.t3_new {
-            self.t3_projects.get(self.t3_project).cloned().map(apps::T3Target::NewThread)
-        } else {
-            self.t3_threads.get(self.t3_choice).cloned().map(apps::T3Target::Thread)
-        }
-    }
-
     fn on_hotkey(&mut self, e: GlobalHotKeyEvent) {
         log::write(&format!("shortcut {:?}", e.state));
         if self.cancel.is_some_and(|c| c.id() == e.id) {
-            if e.state == HotKeyState::Pressed {
+            if e.state == HotKeyState::Pressed && !self.cancel_t3() {
                 self.cancel_recording();
             }
             return;
@@ -811,6 +783,7 @@ impl App {
                 let old_model = self.settings.model_id.clone();
                 self.settings = Settings::load();
                 self.hotkeys_dirty = true;
+                self.sync_t3();
                 if !self.settings.lab.try_again {
                     self.last_audio = None;
                 }
@@ -842,19 +815,22 @@ impl App {
     }
 
     fn start_recording(&mut self, latched: bool) {
+        // A message still waiting for the cancel key goes out now.
+        self.flush_t3();
         self.target_app = crate::text::foreground::app_name();
         let forced = self.forced_profile.take();
         self.active = profiles::effective(&self.settings, self.target_app.as_deref(), forced.as_deref());
         if self.active.lab.code_words {
             self.active.ai_style.push_str(" Keep code names such as userName, user_name and user-name exactly as they are.");
         }
+        let t3 = self.settings.lab.t3.clone();
         if self.note_mode {
             // Goes to the notes file, never to T3 Code.
             self.active.insert_mode = InsertMode::Paste;
-        } else if self.force_t3 {
+        } else if self.force_t3 && t3.is_on() {
             // This shortcut is for T3 Code: the CLI sends the text there from any program.
             self.active.insert_mode = InsertMode::T3;
-        } else if self.active.insert_mode == InsertMode::T3 && !self.target_app.as_deref().is_some_and(apps::is_t3_code_exe) {
+        } else if self.active.insert_mode == InsertMode::T3 && !(t3.is_on() && self.target_app.as_deref().is_some_and(apps::is_t3_code_exe)) {
             // T3 native only sends from T3 Code itself; a forced or mixed profile types elsewhere.
             self.active.insert_mode = InsertMode::Type;
         }
@@ -865,6 +841,9 @@ impl App {
         self.t3_new = false;
         self.t3_project = 0;
         self.t3_picked = false;
+        self.t3_places = Default::default();
+        self.t3_selection.clear();
+        self.t3_rows = None;
         self.active_profile = profiles::matching(&self.settings, self.target_app.as_deref(), forced.as_deref()).map(|p| p.name.clone());
         let model_ready = models::find(&self.active.model_id).is_some_and(|m| m.is_downloaded());
         if !model_ready {
@@ -889,8 +868,13 @@ impl App {
             self.t3_pending = true;
             let in_t3 = self.target_app.as_deref().is_some_and(apps::is_t3_code_exe);
             let proxy = self.proxy.clone();
+            let selection = t3.take_selection && !self.command_mode && self.reply_to.is_none();
             std::thread::spawn(move || {
-                let _ = proxy.send_event(UserEvent::T3Found { recording, found: look_up_t3(in_t3) });
+                let _ = proxy.send_event(UserEvent::T3Found { recording, found: look_up_t3(in_t3, selection) });
+                if t3.machines {
+                    let threads = t3_mcp::threads_elsewhere(3);
+                    let _ = proxy.send_event(UserEvent::T3Elsewhere { recording, threads });
+                }
             });
         }
         self.preload_models();
@@ -951,6 +935,8 @@ impl App {
         self.t3_pending = false;
         self.t3_threads = found.threads;
         self.t3_projects = found.projects;
+        self.t3_places = found.places;
+        self.t3_selection = found.selection;
         if let Some(i) = found.shown {
             self.t3_choice = i;
             self.t3_picked = true;
@@ -1241,14 +1227,12 @@ impl App {
                             }
                         }
                     }
-                } else if self.t3_offers_choice() && !self.t3_picked && !text.is_empty() {
-                    // No thread picked yet: nothing is sent until one is, or it is dropped.
-                    log::write("waiting for a T3 thread to be picked");
-                    self.t3_waiting = Some((text, Instant::now() + T3_PICK_TIMEOUT));
+                } else if self.active.insert_mode == InsertMode::T3 && !text.is_empty() {
+                    self.on_t3_text(text);
                 } else {
                     self.end_t3_choice();
                     self.show_result_until = Some(Instant::now() + SHOW_RESULT);
-                    send_text(text, self.active.insert_mode, press_enter, self.t3_target(), self.active.voice.clone());
+                    send_text(text, self.active.insert_mode, press_enter);
                 }
             }
             Err(e) => {
@@ -1263,7 +1247,7 @@ impl App {
 
     /// Lab "Try again, better": transcribes the last dictation again with a larger model.
     fn try_again(&mut self) {
-        if !matches!(self.state, State::Idle) || self.t3_waiting.is_some() {
+        if !matches!(self.state, State::Idle) || self.t3_waiting.is_some() || self.t3_sending.is_some() {
             return;
         }
         let Some(last) = &self.last_audio else {
@@ -1357,6 +1341,13 @@ impl App {
     fn on_watch(&mut self, event: t3_watch::WatchEvent) {
         use crate::speech::tts::{fill, Line};
         use t3_watch::WatchEvent::*;
+        if !self.settings.lab.t3.is_on() {
+            return;
+        }
+        // Any other news from a thread means its question isn't open any more.
+        if let Working(t) | NeedsOk(t) | Finished(t) | Failed(t) = &event {
+            self.asking.remove(&t.id);
+        }
         let v = self.settings.voice.clone();
         let a = |t: &str| fill(t, &v.address);
         let (line, text, listen_to) = match &event {
@@ -1372,7 +1363,10 @@ impl App {
                 (Line::StillWorking, text, None)
             }
             NeedsOk(t) => (Line::NeedsOk, format!("{} needs your OK. Please approve it in T3 Code.", t.name), None),
-            Question(t, q) => (Line::Question, format!("{} asks: {}", t.name, crate::text::speakable::speakable(q)), Some(t.id.clone())),
+            Question(t, ask) => {
+                let (text, listen) = self.on_question(t, ask);
+                (Line::Question, text, listen.then(|| t.id.clone()))
+            }
             Finished(t) => (Line::Finished, a(&format!("{} is finished{{a}}. Shall I read you the answer?", t.name)), Some(t.id.clone())),
             Failed(t) => (Line::Error, format!("{} ran into an error.", t.name), None),
         };
@@ -1441,6 +1435,15 @@ impl App {
 
     /// Starts a short recording for a spoken reply, unless you're already dictating.
     fn listen_for_reply(&mut self, thread: String) {
+        if self.t3_sending.is_some() {
+            // The cancel key is still for the message on its way: listen right after it.
+            let proxy = self.proxy.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(500));
+                let _ = proxy.send_event(UserEvent::ListenForReply(thread));
+            });
+            return;
+        }
         if !matches!(self.state, State::Idle) || self.t3_waiting.is_some() {
             return;
         }
@@ -1459,46 +1462,22 @@ impl App {
 
     /// Acts on a spoken reply: a command, or a message for the thread.
     fn on_reply(&mut self, thread: String, text: String) {
-        use crate::text::speakable::{chunks, parse_reply, speakable, Reply};
+        use crate::text::speakable::{parse_reply, Reply};
+        if self.on_answer(&thread, &text) {
+            return;
+        }
         let v = self.settings.voice.clone();
         let reply = parse_reply(&text, &v);
         log::write(&format!("reply: {reply:?}"));
-        let read_piece = |app: &mut App| {
-            if let Some((t, pieces, next)) = app.reading.as_mut() {
-                if let Some(piece) = pieces.get(*next).cloned() {
-                    *next += 1;
-                    let more = *next < pieces.len();
-                    let thread = t.clone();
-                    let text = if more && v.cmd_more { format!("{piece} Say more for the rest.") } else { piece };
-                    app.reply_and_listen(text, &thread);
-                    return;
-                }
-            }
-            app.reply_and_listen("That's all of it.".into(), &thread);
-        };
         match reply {
-            Reply::Read => match t3_watch::last_message(&thread) {
-                Some(answer) => {
-                    self.reading = Some((thread.clone(), chunks(&speakable(&answer), 400), 0));
-                    read_piece(self);
-                }
-                None => self.reply_and_listen("There's no answer to read yet.".into(), &thread),
-            },
-            Reply::More => read_piece(self),
+            Reply::Read => self.fetch_answer(thread),
+            Reply::More => self.read_piece(&thread),
             Reply::Repeat => {
                 let last = crate::speech::tts::last_spoken().unwrap_or_else(|| "Nothing to repeat.".into());
                 self.reply_and_listen(last, &thread);
             }
             Reply::Stop => crate::speech::tts::stop(),
-            Reply::Status => {
-                let list = t3_watch::status();
-                let text = if list.is_empty() {
-                    "Nothing is running right now.".to_string()
-                } else {
-                    list.iter().map(|(t, state)| format!("{}: {state}.", t.name)).collect::<Vec<_>>().join(" ")
-                };
-                self.reply_and_listen(text, &thread);
-            }
+            Reply::Status => self.reply_and_listen(t3_watch::status_text(), &thread),
             Reply::End => {
                 self.reading = None;
                 crate::speech::tts::say(crate::speech::tts::fill("Very good{a}.", &v.address), v);
@@ -1506,12 +1485,36 @@ impl App {
             Reply::Other(message) if !message.trim().is_empty() && v.cmd_other => {
                 // Anything else is your next message to the same thread.
                 self.reading = None;
-                if let Some(t) = apps::thread(&thread) {
-                    send_text(message, InsertMode::T3, false, Some(apps::T3Target::Thread(t)), v);
-                }
+                self.reply_to_thread(&thread, message);
             }
             Reply::Other(_) => {}
         }
+    }
+
+    /// The answer asked for with "read it" is there: read its first piece.
+    fn on_t3_answer(&mut self, thread: String, text: Option<String>) {
+        use crate::text::speakable::{chunks, speakable};
+        match text {
+            Some(answer) => {
+                self.reading = Some((thread.clone(), chunks(&speakable(&answer), 400), 0));
+                self.read_piece(&thread);
+            }
+            None => self.reply_and_listen("There's no answer to read yet.".into(), &thread),
+        }
+    }
+
+    fn read_piece(&mut self, thread: &str) {
+        if let Some((t, pieces, next)) = self.reading.as_mut() {
+            if let Some(piece) = pieces.get(*next).cloned() {
+                *next += 1;
+                let more = *next < pieces.len();
+                let thread = t.clone();
+                let text = if more && self.settings.voice.cmd_more { format!("{piece} Say more for the rest.") } else { piece };
+                self.reply_and_listen(text, &thread);
+                return;
+            }
+        }
+        self.reply_and_listen("That's all of it.".into(), thread);
     }
 
     /// Paste the last dictation again, with the current insert mode.
@@ -1520,7 +1523,10 @@ impl App {
             return;
         }
         let text = self.last_text.clone();
-        let mode = self.settings.insert_mode;
+        let mode = match self.settings.insert_mode {
+            InsertMode::T3 if !self.settings.lab.t3.is_on() => InsertMode::Type,
+            mode => mode,
+        };
         self.last_undoable = false;
         std::thread::spawn(move || {
             if let Err(e) = insert::insert(&text, mode, false) {
@@ -1584,6 +1590,10 @@ impl App {
                 let left = self.t3_waiting.as_ref().map_or(0, |(_, d)| d.saturating_duration_since(Instant::now()).as_secs_f32().ceil() as u32);
                 (Phase::Choosing(left), vec![0.0; overlay::BARS])
             }
+            State::Idle if self.t3_sending.is_some() => {
+                let left = self.t3_sending.as_ref().map_or(0, |(_, at)| at.saturating_duration_since(Instant::now()).as_secs_f32().ceil() as u32);
+                (Phase::Sending(left), vec![0.0; overlay::BARS])
+            }
             State::Idle if showing_result => (Phase::Done, vec![0.0; overlay::BARS]),
             State::Idle | State::Starting { .. } => {
                 if let Some(o) = self.overlay.as_mut() {
@@ -1598,13 +1608,18 @@ impl App {
         } else {
             self.overlay = Overlay::open(target);
         }
-        let badge = if self.note_mode { Some("Note".to_string()) } else { self.active_profile.clone() };
+        let mut badge = if self.note_mode { Some("Note".to_string()) } else { self.active_profile.clone() };
+        if !self.t3_selection.is_empty() {
+            badge = Some(badge.map_or_else(|| "+ selection".to_string(), |b| format!("{b} + selection")));
+        }
         if let Some(o) = self.overlay.as_mut() {
             o.set_badge(badge);
             o.set_done_label(self.done_label);
             o.set_countdown(self.countdown);
             // Nothing is highlighted until a number key is pressed.
-            if self.t3_new {
+            if let Some((rows, new)) = &self.t3_rows {
+                o.set_threads(rows.clone(), (rows.len() == 1).then_some(0), *new);
+            } else if self.t3_new {
                 o.set_threads(self.t3_projects.iter().map(|p| p.title.clone()).collect(), self.t3_picked.then_some(self.t3_project), true);
             } else {
                 o.set_threads(self.t3_threads.iter().map(apps::T3Thread::label).collect(), self.t3_picked.then_some(self.t3_choice), false);
@@ -1744,7 +1759,7 @@ impl App {
     }
 
     fn next_wake(&self) -> ControlFlow {
-        if matches!(self.state, State::Recording { .. } | State::Transcribing) || self.t3_waiting.is_some() {
+        if matches!(self.state, State::Recording { .. } | State::Transcribing) || self.t3_waiting.is_some() || self.t3_sending.is_some() {
             return ControlFlow::WaitUntil(Instant::now() + FRAME);
         }
         if let Some(until) = self.show_result_until {
@@ -1938,44 +1953,19 @@ mod tests {
     }
 }
 
-/// Inserts the text on its own thread: pasting waits for keys to be released and for the
-/// target app, and the event loop (the card) must keep running meanwhile.
-/// ME_VOICE_NO_INSERT=1: don't paste (stress tests must not type into other windows).
-/// For T3 Code it then says "Sent" / "New session started", or the error line when it failed.
 /// Minutes between "still working" lines, read by the T3 watcher thread.
 static STILL_EVERY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(2);
 
-fn send_text(text: String, mode: InsertMode, press_enter: bool, t3_target: Option<apps::T3Target>, voice: crate::settings::VoiceSettings) {
+/// Inserts the text on its own thread: pasting waits for keys to be released and for the
+/// target app, and the event loop (the card) must keep running meanwhile.
+/// ME_VOICE_NO_INSERT=1: don't paste (stress tests must not type into other windows).
+fn send_text(text: String, mode: InsertMode, press_enter: bool) {
     if std::env::var("ME_VOICE_NO_INSERT").as_deref() == Ok("1") {
         return;
     }
     std::thread::spawn(move || {
-        use crate::speech::tts::{announce, Line};
-        let result = insert::insert_to(&text, mode, press_enter, t3_target.as_ref());
-        if let Err(e) = &result {
+        if let Err(e) = insert::insert(&text, mode, press_enter) {
             log::write(&e.to_string());
-        }
-        if mode == InsertMode::T3 && !text.is_empty() && voice.talk_back {
-            if matches!(result, Ok(true)) {
-                match &t3_target {
-                    Some(apps::T3Target::Thread(t)) => t3_watch::watch_thread(&t.id),
-                    Some(apps::T3Target::NewThread(p)) => t3_watch::watch_new_thread_in(&p.id),
-                    None => match apps::last_opened_thread() {
-                        Some((id, _)) if crate::app::apps::new_chat_message(&text).is_none() => t3_watch::watch_thread(&id),
-                        Some((_, project)) => t3_watch::watch_new_thread_in(&project),
-                        None => {}
-                    },
-                }
-            }
-        }
-        if mode == InsertMode::T3 && !text.is_empty() {
-            let line = match (result, &t3_target) {
-                (Ok(true), Some(apps::T3Target::NewThread(_))) => Line::NewChat,
-                (Ok(true), _) => Line::Sent,
-                _ => Line::Error,
-            };
-            // Plays after the stop line: lines wait for each other.
-            announce(line, &voice);
         }
     });
 }

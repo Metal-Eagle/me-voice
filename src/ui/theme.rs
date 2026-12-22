@@ -376,6 +376,7 @@ pub enum Icon {
     Sparkle,
     Speaker,
     Flask,
+    Prompt,
 }
 
 /// Coloured round badge with an icon (dashboard cards).
@@ -469,6 +470,12 @@ pub fn paint_icon(p: &egui::Painter, c: Pos2, icon: Icon, colour: Color32, s: f3
             p.add(egui::Shape::closed_line(vec![at(-2.5, -8.0), at(-2.5, -2.5), at(-7.5, 7.5), at(7.5, 7.5), at(2.5, -2.5), at(2.5, -8.0)], stroke));
             p.line_segment([at(-4.5, -8.0), at(4.5, -8.0)], stroke);
             p.line_segment([at(-5.0, 2.5), at(5.0, 2.5)], stroke);
+        }
+        Icon::Prompt => {
+            // A terminal window with a prompt.
+            p.rect_stroke(egui::Rect::from_center_size(c, Vec2::new(18.0, 14.0) * s), 2.5 * s, stroke, egui::StrokeKind::Middle);
+            p.add(egui::Shape::line(vec![at(-5.0, -3.0), at(-1.5, 0.0), at(-5.0, 3.0)], stroke));
+            p.line_segment([at(1.0, 3.0), at(5.0, 3.0)], stroke);
         }
         Icon::Layers => {
             // Three stacked diamonds.

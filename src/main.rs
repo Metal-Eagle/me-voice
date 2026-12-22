@@ -76,7 +76,7 @@ fn run() -> Result<()> {
             let id = args.get(1).ok_or_else(|| anyhow!("usage: me-voice t3-watch <thread> [seconds]"))?;
             let seconds: u64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(30);
             app::t3_watch::start(|e| println!("event: {e:?}"), || 1);
-            app::t3_watch::watch_thread(id);
+            app::t3_watch::watch_thread(id, app::t3_watch::now_ms());
             std::thread::sleep(std::time::Duration::from_secs(3));
             println!("status: {:?}", app::t3_watch::status());
             println!("last message: {:?}", app::t3_watch::last_message(id).map(|m| m.chars().take(120).collect::<String>()));

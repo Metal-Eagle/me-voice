@@ -146,8 +146,19 @@ fn load_whisper(model_path: &Path) -> Result<WhisperContext> {
     // Flash attention: slower on the CPU (1.53 s vs 1.27 s for 20 s of speech), faster on the
     // GPU (large-v3-turbo, 25 s of speech: 0.30 s vs 0.44 s), so only on with the GPU.
     // ME_VOICE_FLASH=0/1 overrides it (testing).
-    ctx_params.flash_attn(env_flag("ME_VOICE_FLASH", use_gpu));
+    ctx_params.flash_attn(flash_attention());
     WhisperContext::new_with_params(model_path, ctx_params).map_err(|e| anyhow!("loading model {}: {e}", model_path.display()))
+}
+
+fn flash_attention() -> bool {
+    env_flag("ME_VOICE_FLASH", env_flag("ME_VOICE_GPU", gpu_device().is_some()))
+}
+
+/// With flash attention whisper.cpp reads the encoded audio in blocks of 256 frames, without
+/// masking what lies past the end of the clip: a short clip then also "hears" the end of the
+/// clip before it. Whole blocks leave nothing past the end.
+fn whole_blocks(audio_ctx: i32, flash: bool) -> i32 {
+    if flash { ((audio_ctx + 255) / 256 * 256).min(FULL_AUDIO_CTX) } else { audio_ctx }
 }
 
 fn whisper_text(state: &mut WhisperState, samples: &[f32], req: &Request) -> Result<String> {
@@ -212,9 +223,9 @@ fn whisper_text(state: &mut WhisperState, samples: &[f32], req: &Request) -> Res
     let audio_ctx = if let Some(override_ctx) = std::env::var("ME_VOICE_AUDIO_CTX").ok().and_then(|v| v.parse::<i32>().ok()) {
         override_ctx.clamp(0, FULL_AUDIO_CTX)
     } else if req.acft {
-        audio_ctx_for(audio.len())
+        whole_blocks(audio_ctx_for(audio.len()), flash_attention())
     } else {
-        audio_ctx_for_standard(audio.len())
+        whole_blocks(audio_ctx_for_standard(audio.len()), flash_attention())
     };
     if audio_ctx > 0 && audio_ctx < FULL_AUDIO_CTX {
         params.set_audio_ctx(audio_ctx);
@@ -514,5 +525,14 @@ mod tests {
         assert_eq!(audio_ctx_for_standard(SAMPLE_RATE * 2), 384);
         assert_eq!(audio_ctx_for_standard(SAMPLE_RATE * 6), 448);
         assert_eq!(audio_ctx_for_standard(SAMPLE_RATE * 30), FULL_AUDIO_CTX);
+    }
+
+    #[test]
+    fn flash_attention_gets_whole_blocks() {
+        assert_eq!(whole_blocks(audio_ctx_for(SAMPLE_RATE), true), 256);
+        assert_eq!(whole_blocks(256, true), 256);
+        assert_eq!(whole_blocks(312, true), 512);
+        assert_eq!(whole_blocks(1400, true), FULL_AUDIO_CTX);
+        assert_eq!(whole_blocks(64, false), 64);
     }
 }

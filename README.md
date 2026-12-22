@@ -64,7 +64,7 @@ A menu on the left with these pages:
   - **How it works**: *Hold or tap* (default) starts on press; a quick tap keeps listening until you tap again, and holding it while talking stops when you let go. *Hold only* listens while the key is held and stops when you let go. *Tap only* toggles on each press and ignores releases. The hold threshold applies to *Hold or tap* only.
   - **More shortcuts**: add extra shortcuts that work like the dictation shortcut but do something else: *Dictate with profile* dictates with the profile you name, *Paste last dictation* pastes the previous text again, and *Fix last dictation* opens the fix window. A shortcut that equals the dictation shortcut or another extra one shows a warning and should be changed.
 - **Speech**: microphone (or the system default), model, download status, language, the **live preview model**, and **Speed**: transcribe while you talk, low-power mode for slower computers, and CPU threads. If the chosen microphone is unplugged, the system default is used.
-- **Behaviour**: paste via clipboard (default) or type out; free memory after N minutes idle; beeps; start at login. With T3 Code installed, **Send to T3 Code as me** (on by default) starts messages sent to a T3 thread with `$me`, so the agent reads them as yours instead of as sent through T3's tools.
+- **Behaviour**: paste via clipboard (default) or type out; free memory after N minutes idle; beeps; start at login.
 - **Words**: add, edit and remove snippets right in the window; dictionary words (one per line); filler-word removal; spoken formatting.
 - **Lab**: experiments, all off by default. They may change or disappear; the ones people like move to a normal page.
   - *Code words*: "camel case user name" becomes `userName` (also snake, kebab and Pascal case). A name ends at "end case", at punctuation, or at a word such as "and" or "then".
@@ -73,6 +73,14 @@ A menu on the left with these pages:
   - *Read selection aloud*: a shortcut copies the selected text and reads it with the Kokoro voice (English). Press it again to stop.
   - *Try again, better*: a shortcut transcribes the last dictation again with a larger model and replaces the pasted text. Press it before you type anything else. The audio stays in memory only.
   - *Say the format*: pause, then end with "as an email", "as a list", "in English" or "in Dutch", or say "format as a list" without a pause. Needs a provider on the AI page.
+  - *T3 Code* (Windows): adds the **T3 Code** page below to the menu.
+- **T3 Code** (only while it is on in the Lab): everything about T3 Code in one place.
+  - *Now*: the threads that run, wait for you or finished today. **Open** shows the thread in T3 Code.
+  - *Sending*: the **Dictate to T3 Code** shortcut works from any program; the card lists your threads and a number key picks one, 0 starts a new one. Also here: what happens when you dictate inside T3 Code itself, and **Send as me** (on by default), which starts messages with `$me` so the agent reads them as yours.
+  - *Extras*, each with its own switch: "To Webshop: fix the rounding test" picks the project or thread by name; selected text goes along; "New chat in a worktree with opus in Webshop: ..." starts a chat that way; a question is read out with its options and you answer "option two" or in your own words; "What did I miss" tells what finished, failed or waits; every message waits three seconds so the cancel key can stop it; "Hold on, ..." reaches an agent while it works; "To all: ..." goes to every thread that is working.
+  - *Say out loud when…* and *You can answer*: the spoken updates and what you can say back. **Follow → All my threads** also reports on threads you started by hand.
+  - *Connection and other machines*: **Connect** asks for your approval in the browser. Needed for threads on other machines, questions with several parts, and "Hold on". Link the other machine in T3 Code first (`t3 pair` there, `t3 environment link` here). me-voice only sends messages and answers, never commands. The approval is kept in Windows Credential Manager.
+  - *Usage*: your limits, with a warning when one is 90% used.
   - *Pause music* (Windows): pauses what other apps play while the microphone is open.
   - *Give feedback* opens a new GitHub issue in your browser with the experiment, the me-voice version and the operating system filled in; you post it yourself.
 - **About**: version, plus buttons to open the models and settings folders.

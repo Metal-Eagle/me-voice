@@ -10,3 +10,4 @@ pub mod lab;
 pub mod polish;
 pub mod profiles;
 pub mod speakable;
+pub mod t3_route;

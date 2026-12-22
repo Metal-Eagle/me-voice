@@ -4,17 +4,9 @@ use super::*;
 use crate::settings::{StopSound, VoiceSettings};
 use crate::speech::tts::{fill, say, Line};
 
-/// The moments that can be spoken, with their titles on the page.
-const LINES: [(Line, &str); 10] = [
+/// The moments that can be spoken; those of T3 Code are on its own page.
+const LINES: [(Line, &str); 2] = [
     (Line::Stop, "Listening stops"),
-    (Line::Sent, "Sent to T3 Code"),
-    (Line::NewChat, "New chat started"),
-    (Line::Working, "Agent is working"),
-    (Line::StillWorking, "Still working"),
-    (Line::NeedsOk, "Needs your OK"),
-    (Line::Question, "Has a question"),
-    (Line::Finished, "Finished"),
-    (Line::Error, "Something went wrong"),
     (Line::CommandAnswer, "Command Mode answers"),
 ];
 
@@ -80,6 +72,45 @@ fn address_label(address: &str) -> &str {
         "" => "nothing",
         a => a,
     }
+}
+
+/// A spoken moment with an example, its switch or menu, and a play button.
+pub(super) fn line_row(ui: &mut egui::Ui, v: &mut VoiceSettings, line: Line, title: &str, is_installed: bool) {
+    let example = format!("\"{}\"", fill(line.variants()[0], &v.address));
+    setting_row(ui, title, &example, |ui| {
+        {
+            // Right to left: the play button first, so they line up in one column.
+            if play_button(ui, is_installed).on_hover_text("Play").clicked() {
+                say(line.text(v), v.clone());
+            }
+            ui.add_space(6.0);
+            match line {
+                Line::Stop => {
+                    egui::ComboBox::from_id_salt("stop-sound")
+                        .selected_text(stop_sound_label(v.stop_sound))
+                        .show_ui(ui, |ui| {
+                            for s in [StopSound::Beep, StopSound::Voice, StopSound::Off] {
+                                ui.selectable_value(&mut v.stop_sound, s, stop_sound_label(s));
+                            }
+                        });
+                }
+                Line::StillWorking => {
+                    egui::ComboBox::from_id_salt("still-working")
+                        .selected_text(still_working_label(v.say_still_working_minutes))
+                        .show_ui(ui, |ui| {
+                            for m in [0, 1, 2, 5] {
+                                ui.selectable_value(&mut v.say_still_working_minutes, m, still_working_label(m));
+                            }
+                        });
+                }
+                _ => {
+                    if let Some(on) = line_switch(v, line) {
+                        toggle(ui, on);
+                    }
+                }
+            }
+        }
+    });
 }
 
 impl SettingsApp {
@@ -155,87 +186,23 @@ impl SettingsApp {
             theme::section_label(ui, "SAY OUT LOUD WHEN…");
             group(ui, |ui| {
                 for (line, title) in LINES {
-                    let example = format!("\"{}\"", fill(line.variants()[0], &v.address));
-                    setting_row(ui, title, &example, |ui| {
-                        {
-                            // Right to left: the play button first, so they line up in one column.
-                            if play_button(ui, is_installed).on_hover_text("Play").clicked() {
-                                say(line.text(v), v.clone());
-                            }
-                            ui.add_space(6.0);
-                            match line {
-                                Line::Stop => {
-                                    egui::ComboBox::from_id_salt("stop-sound")
-                                        .selected_text(stop_sound_label(v.stop_sound))
-                                        .show_ui(ui, |ui| {
-                                            for s in [StopSound::Beep, StopSound::Voice, StopSound::Off] {
-                                                ui.selectable_value(&mut v.stop_sound, s, stop_sound_label(s));
-                                            }
-                                        });
-                                }
-                                Line::StillWorking => {
-                                    egui::ComboBox::from_id_salt("still-working")
-                                        .selected_text(still_working_label(v.say_still_working_minutes))
-                                        .show_ui(ui, |ui| {
-                                            for m in [0, 1, 2, 5] {
-                                                ui.selectable_value(&mut v.say_still_working_minutes, m, still_working_label(m));
-                                            }
-                                        });
-                                }
-                                _ => {
-                                    if let Some(on) = line_switch(v, line) {
-                                        toggle(ui, on);
-                                    }
-                                }
-                            }
-                        }
-                    });
+                    line_row(ui, v, line, title, is_installed);
                 }
-            });
-
-            theme::section_label(ui, "YOU CAN SAY");
-            group(ui, |ui| {
-                setting_row(ui, "yes / read it", "Read the answer (short)", |ui| {
-                    toggle(ui, &mut v.cmd_read);
-                });
-                setting_row(ui, "more", "Keep reading", |ui| {
-                    toggle(ui, &mut v.cmd_more);
-                });
-                setting_row(ui, "repeat", "Say the last line again", |ui| {
-                    toggle(ui, &mut v.cmd_repeat);
-                });
-                setting_row(ui, "stop / quiet", "Stop talking now", |ui| {
-                    toggle(ui, &mut v.cmd_stop);
-                });
-                setting_row(ui, "status", "\"What's it doing?\"", |ui| {
-                    toggle(ui, &mut v.cmd_status);
-                });
-                setting_row(ui, "no / that's all", "End the conversation", |ui| {
-                    toggle(ui, &mut v.cmd_end);
-                });
-                setting_row(ui, "Anything else", "Is sent as your next message to the same T3 thread.", |ui| {
-                    toggle(ui, &mut v.cmd_other);
-                });
             });
 
             theme::section_label(ui, "CONVERSATION");
             group(ui, |ui| {
-                setting_row(ui, "Listen after speaking", "After a question or \"Finished\", it listens for your answer.", |ui| {
-                    toggle(ui, &mut v.listen_after_speaking);
-                });
-                setting_row(ui, "Wait for an answer", "", |ui| {
-                    ui.add(egui::Slider::new(&mut v.answer_wait_seconds, 2..=20).suffix(" s"));
-                });
                 setting_row(ui, "Interrupt by talking", "Start speaking or press the shortcut to cut it off.", |ui| {
                     toggle(ui, &mut v.interrupt_by_talking);
-                });
-                setting_row(ui, "Wait for quiet", "While another app plays sound (music, a call), T3 updates wait until it stops.", |ui| {
-                    toggle(ui, &mut v.wait_for_quiet);
                 });
             });
         });
 
         ui.add_space(8.0);
+        if self.t3_installed {
+            let on = self.edit.lab.t3.is_on();
+            ui.weak(if on { "What it says about T3 Code, and what you can answer, is on the T3 Code page." } else { "To hear what your agents in T3 Code are doing, switch on T3 Code on the Lab page." });
+        }
         ui.label(egui::RichText::new("Kokoro and its files stay on this PC. Nothing you hear is generated online.").size(12.0).weak());
     }
 }

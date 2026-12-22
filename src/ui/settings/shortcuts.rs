@@ -37,12 +37,16 @@ impl SettingsApp {
     pub(super) fn extra_shortcuts(&mut self, ui: &mut egui::Ui) {
         let mut remove = None;
         group(ui, |ui| {
-            if self.edit.extra_shortcuts.is_empty() {
+            // The T3 Code shortcut has its place on the T3 Code page.
+            if self.edit.extra_shortcuts.iter().all(|e| e.action == ShortcutAction::DictateToT3) {
                 ui.add_space(8.0);
-                ui.weak("Add a shortcut to dictate with a profile, to send a dictation to T3 Code, or to paste or fix your last dictation.");
+                ui.weak("Add a shortcut to dictate with a profile, or to paste or fix your last dictation.");
                 ui.add_space(8.0);
             }
             for i in 0..self.edit.extra_shortcuts.len() {
+                if self.edit.extra_shortcuts[i].action == ShortcutAction::DictateToT3 {
+                    continue;
+                }
                 theme::row_divider(ui);
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -57,9 +61,6 @@ impl SettingsApp {
                             };
                             if ui.selectable_label(matches!(extra.action, ShortcutAction::Dictate { .. }), "Dictate with profile").clicked() {
                                 extra.action = ShortcutAction::Dictate { profile };
-                            }
-                            if ui.selectable_label(extra.action == ShortcutAction::DictateToT3, "Dictate to T3 Code").clicked() {
-                                extra.action = ShortcutAction::DictateToT3;
                             }
                             if ui.selectable_label(extra.action == ShortcutAction::PasteLast, "Paste last dictation").clicked() {
                                 extra.action = ShortcutAction::PasteLast;
@@ -115,6 +116,8 @@ impl SettingsApp {
             .extra_shortcuts
             .iter()
             .enumerate()
+            // A T3 Code shortcut does nothing while T3 Code is off.
+            .filter(|(_, e)| e.action != ShortcutAction::DictateToT3 || self.edit.lab.t3.is_on())
             .any(|(j, e)| j != i && e.hotkey.parse::<global_hotkey::hotkey::HotKey>().is_ok_and(|hk| hk.id() == id));
         same_as_other.then_some("Already used by another shortcut.")
     }

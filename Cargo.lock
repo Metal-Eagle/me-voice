@@ -2817,7 +2817,7 @@ dependencies = [
 
 [[package]]
 name = "me-voice"
-version = "2.8.0"
+version = "2.9.0"
 dependencies = [
  "ab_glyph",
  "anyhow",

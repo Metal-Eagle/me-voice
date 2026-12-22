@@ -63,6 +63,8 @@ pub enum Phase {
     Polishing(bool),
     /// The text is done and waits for a T3 thread to be picked; seconds left before it is dropped.
     Choosing(u32),
+    /// On its way to T3 Code; seconds left in which the cancel key stops it.
+    Sending(u32),
     Done,
 }
 
@@ -230,6 +232,8 @@ impl Overlay {
             (Phase::Polishing(false), _) => (YELLOW, "POLISHING".to_string()),
             (Phase::Polishing(true), _) => (YELLOW, "POLISHING · CLAUDE".to_string()),
             (Phase::Choosing(left), _) => (YELLOW, format!("PICK A THREAD · DROPPED IN {left} S")),
+            (Phase::Sending(left), _) => (YELLOW, format!("SENDING IN {left} S · ESC TO CANCEL")),
+            (Phase::Done, _) if self.done_label == "NOT SENT" => (RED, self.done_label.to_string()),
             (Phase::Done, _) => (GREEN, self.done_label.to_string()),
         };
         let blink = if phase == Phase::Listening {

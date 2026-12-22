@@ -277,7 +277,14 @@ pub(super) fn idle_deadline(transcriber: &Mutex<Transcriber>, keep: Duration) ->
 /// shown there is picked already (added to the list when it isn't one of the recent ones).
 /// From another program nothing is picked until a number key, nor when T3's window won't say
 /// which thread it shows.
-pub(super) fn look_up_t3(in_t3: bool) -> T3Lookup {
+/// With `selection` also the text selected in the window in front.
+pub(super) fn look_up_t3(in_t3: bool, selection: bool) -> T3Lookup {
+    // On its own thread: a program that is slow to answer may not hold up the threads.
+    let selected = selection.then(|| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(crate::text::context::selected_text()));
+        rx
+    });
     // Asked first: it reads the window in front, which may change.
     let id = in_t3.then(apps::shown_thread).flatten();
     let (mut threads, projects) = apps::recent();
@@ -293,7 +300,9 @@ pub(super) fn look_up_t3(in_t3: bool) -> T3Lookup {
         None if in_t3 => log::write("T3 thread shown: unknown"),
         None => {}
     }
-    T3Lookup { threads, projects, shown }
+    let places = apps::places();
+    let selection = selected.and_then(|rx| rx.recv_timeout(Duration::from_secs(1)).ok()).unwrap_or_default();
+    T3Lookup { threads, projects, shown, places, selection }
 }
 
 #[cfg(test)]

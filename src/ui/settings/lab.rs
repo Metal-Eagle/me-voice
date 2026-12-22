@@ -32,6 +32,10 @@ const SAY_FORMAT: Experiment = Experiment {
     title: "Say the format",
     description: "Pause, then end with \"as an email\", \"as a list\" or \"in English\", and the AI rewrites your text.",
 };
+const T3_CODE: Experiment = Experiment {
+    title: "T3 Code",
+    description: "Dictate to your agents in T3 Code, hear what they are doing and answer them. Adds a T3 Code page to the menu with all its options.",
+};
 const PAUSE_MUSIC: Experiment = Experiment {
     title: "Pause music",
     description: "Pauses music and videos in other apps while you dictate, then plays them again.",
@@ -40,6 +44,19 @@ const PAUSE_MUSIC: Experiment = Experiment {
 impl SettingsApp {
     pub(super) fn lab_page(&mut self, ui: &mut egui::Ui) {
         page_header(ui, "Lab", "Experiments to try out. They may change or disappear; the ones people like get a place of their own.");
+
+        experiment(ui, &T3_CODE, |ui| {
+            let reason = if cfg!(windows) { "T3 Code isn't installed on this PC." } else { "Only on Windows for now." };
+            let mut on = self.edit.lab.t3.is_on();
+            // Can always be switched off again.
+            ui.add_enabled_ui(self.t3_installed || on, |ui| {
+                if toggle(ui, &mut on).changed() {
+                    self.edit.lab.t3.on = Some(on);
+                }
+            })
+            .response
+            .on_disabled_hover_text(reason);
+        });
 
         experiment(ui, &CODE_WORDS, |ui| {
             toggle(ui, &mut self.edit.lab.code_words);
@@ -149,7 +166,7 @@ fn experiment(ui: &mut egui::Ui, e: &Experiment, switch: impl FnOnce(&mut egui::
     });
 }
 
-fn hint(ui: &mut egui::Ui, text: &str) {
+pub(super) fn hint(ui: &mut egui::Ui, text: &str) {
     ui.add_space(6.0);
     ui.add(egui::Label::new(egui::RichText::new(text).size(13.0).color(ORANGE)).wrap());
     ui.add_space(6.0);

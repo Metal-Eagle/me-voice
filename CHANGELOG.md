@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.9.0 - 2026-12-22
+
+- New (Windows): **T3 Code** on the Lab page. Switched on, a **T3 Code** page appears in the menu with everything about T3 Code in one place. It is on by itself if you already dictate to T3 Code; off means no T3 shortcut, no updates and no T3 options.
+  - The options for T3 Code moved there from Shortcut, Behaviour, Voice and Profiles. Your choices are kept.
+  - **Now**: the threads that run, wait for you or finished today, with a button that opens the thread.
+  - Extras, each with its own switch: say where it goes ("To Webshop: fix the rounding test"), send the selected text along, say how a new chat starts ("New chat in a worktree with opus: ..."), hear the options of a question and answer "option two", "What did I miss", three seconds to cancel a message, speak up while an agent works ("Hold on, ..."), and "To all: ...".
+  - **Follow all my threads** (off by default): also hear about threads you started by hand.
+  - **Usage**: your limits, with a warning when one is 90% used.
+  - **Connection** (try-out): approve me-voice once in the browser for threads on other machines, questions with several parts, and speaking up while an agent works.
+- Changed: an answer to a T3 question no longer starts with "$me".
+- Fixed (graphics card): a very short dictation could end with words from the dictation before it, or repeat itself.
+
 ## 2.8.0 - 2026-12-22
 
 - New: **Lab** page with experiments, all off until you switch them on. **Give feedback** opens a GitHub issue with the experiment filled in; nothing is sent by itself.

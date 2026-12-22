@@ -8,6 +8,7 @@ mod lab;
 mod profiles;
 mod shortcuts;
 mod speech;
+mod t3;
 mod voice;
 mod words;
 
@@ -36,6 +37,8 @@ enum Page {
     Ai,
     Voice,
     Lab,
+    /// Only in the menu while T3 Code is on in the Lab.
+    T3,
     About,
 }
 
@@ -108,8 +111,9 @@ struct SettingsApp {
     ai_test: Arc<Mutex<Option<String>>>,
     /// The About page's update check, filled in by a background thread.
     update: Arc<Mutex<UpdateState>>,
-    /// Whether T3 Code is installed, which adds the "T3 native" insert option to the Profiles page.
     t3_installed: bool,
+    /// What the T3 Code page shows about T3 Code itself.
+    t3: t3::Live,
 }
 
 /// Where a voice command works, shown as a coloured tag on the Words page.
@@ -188,6 +192,7 @@ pub fn run() -> Result<()> {
         Ok("ai") => Page::Ai,
         Ok("voice") => Page::Voice,
         Ok("lab") => Page::Lab,
+        Ok("t3") => Page::T3,
         Ok("about") => Page::About,
         Ok("shortcut") => Page::Shortcut,
         Ok("history") => Page::History,
@@ -228,6 +233,7 @@ pub fn run() -> Result<()> {
         ai_test: Arc::new(Mutex::new(None)),
         update: Arc::new(Mutex::new(UpdateState::NotChecked)),
         t3_installed: crate::app::apps::t3_code_installed(),
+        t3: Default::default(),
     };
     app.check_downloads();
     let result = eframe::run_native(
@@ -330,15 +336,19 @@ impl SettingsApp {
                 (Page::Ai, Icon::Sparkle, "AI"),
                 (Page::Voice, Icon::Speaker, "Voice"),
                 (Page::Lab, Icon::Flask, "Lab"),
+                (Page::T3, Icon::Prompt, "T3 Code"),
                 (Page::About, Icon::Info, "About"),
             ] {
+                if page == Page::T3 && !self.edit.lab.t3.is_on() {
+                    continue;
+                }
                 if theme::nav_item(ui, icon, label, self.page == page) {
                     if page != self.page {
                         self.cancel_capture();
                     }
                     match page {
                         Page::History | Page::Dashboard => self.history.set_entries(crate::text::history::load()),
-                        Page::Speech | Page::Voice | Page::Lab => self.check_downloads(),
+                        Page::Speech | Page::Voice | Page::Lab | Page::T3 => self.check_downloads(),
                         _ => {}
                     }
                     self.page = page;
@@ -392,6 +402,7 @@ impl SettingsApp {
                             Page::Ai => self.ai_page(ui),
                             Page::Voice => self.voice_page(ui),
                             Page::Lab => self.lab_page(ui),
+                            Page::T3 => self.t3_page(ui),
                             Page::About => self.about_page(ui),
                         }
                     });
@@ -507,6 +518,10 @@ impl SettingsApp {
 
     fn take_screenshot(&mut self, ctx: &egui::Context) {
         let Some(path) = &self.screenshot else { return };
+        if self.page == Page::T3 && !self.t3.ready() {
+            ctx.request_repaint();
+            return;
+        }
         self.frames += 1;
         if self.frames == 10 {
             self.draw_times.sort();
