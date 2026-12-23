@@ -80,9 +80,7 @@ pub fn load_dictionary() -> Dictionary {
 
 /// Writes dictionary.json (used by the fix window and the settings page).
 pub fn save_dictionary(dict: &Dictionary) -> anyhow::Result<()> {
-    fs::create_dir_all(config_dir())?;
-    fs::write(config_dir().join("dictionary.json"), serde_json::to_string_pretty(dict)?)?;
-    Ok(())
+    crate::settings::write_json(&config_dir().join("dictionary.json"), dict)
 }
 
 pub fn load_snippets() -> Snippets {
@@ -262,7 +260,10 @@ fn normalise(s: &str) -> String {
 fn fillers(lang: &str) -> &'static [&'static str] {
     match lang {
         "nl" => &["eh", "ehm", "uh", "uhm", "euh"],
-        _ => &["um", "uh", "uhm", "umm", "er", "erm", "ah", "hmm", "mm"],
+        "en" => &["um", "uh", "uhm", "umm", "er", "erm", "ah", "hmm", "mm"],
+        // Other languages and "auto": only sounds that are no word anywhere. "er" is a word in
+        // Dutch and German, "um" in German and Portuguese.
+        _ => &["uh", "uhm", "umm", "erm", "hmm"],
     }
 }
 
@@ -271,7 +272,9 @@ fn remove_fillers(text: &str, lang: &str) -> String {
     let mut kept: Vec<String> = Vec::new();
     for word in text.split_whitespace() {
         let core = word.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
-        if fillers.contains(&core.as_str()) {
+        // "5 mm" is a length, not a hesitation.
+        let unit = core == "mm" && kept.last().is_some_and(|p| p.ends_with(|c: char| c.is_ascii_digit()));
+        if fillers.contains(&core.as_str()) && !unit {
             if let Some(prev) = kept.last_mut() {
                 // "Thanks, uh, for" -> "Thanks for", but keep sentence punctuation
                 // that was attached to the filler ("fine, um." -> "fine.").
@@ -475,6 +478,19 @@ mod tests {
     fn removes_fillers_and_repeats() {
         let out = clean("Um, I think the the plan is, uh, fine.", &settings(), &Dictionary::default(), &Snippets::new(), &Commands::new());
         assert_eq!(out, "I think the plan is fine.");
+    }
+
+    #[test]
+    fn fillers_of_one_language_stay_in_another() {
+        let auto = Settings { language: "auto".into(), ..Settings::default() };
+        assert_eq!(run("Uh, er is een probleem", &auto), "Er is een probleem");
+        let german = Settings { language: "de".into(), ..Settings::default() };
+        assert_eq!(run("Er kommt um acht, uhm, nach Hause", &german), "Er kommt um acht nach Hause");
+    }
+
+    #[test]
+    fn millimetres_are_not_a_filler() {
+        assert_eq!(run("The gap is 5 mm wide, mm, I think", &settings()), "The gap is 5 mm wide I think");
     }
 
     #[test]

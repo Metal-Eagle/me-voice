@@ -188,9 +188,8 @@ impl ParagraphApp {
     /// Locks in what has been said since the last line and starts the next one.
     fn new_line(&mut self) {
         let Some(rec) = &self.rec else { return };
-        let all = rec.snapshot();
-        let line = all.get(self.offset..).unwrap_or_default().to_vec();
-        self.offset = all.len();
+        let line = rec.snapshot_from(self.offset);
+        self.offset += line.len();
         self.generation = self.generation.wrapping_add(1);
         self.preview_abort.store(true, Ordering::Relaxed);
         self.preview_running = false;
@@ -290,11 +289,9 @@ impl ParagraphApp {
             return;
         }
         self.preview_seconds = seconds;
-        let all = rec.snapshot();
-        let mut line = all.get(self.offset..).unwrap_or_default().to_vec();
-        if line.len() > PREVIEW_WINDOW {
-            line.drain(..line.len() - PREVIEW_WINDOW);
-        }
+        // Only the end of the recording is copied, however long the paragraph is.
+        let recorded = (seconds * crate::speech::transcriber::SAMPLE_RATE as f32) as usize;
+        let line = rec.snapshot_from(self.offset.max(recorded.saturating_sub(PREVIEW_WINDOW)));
         // Nothing worth recognising yet: skip the work (and made-up words from silence).
         if audio::trim_silence(&line, self.settings.silence_level).is_empty() {
             return;

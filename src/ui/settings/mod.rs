@@ -34,6 +34,7 @@ enum Page {
     Behaviour,
     Words,
     Profiles,
+    /// Only in the menu while AI is on in the Lab.
     Ai,
     Voice,
     Lab,
@@ -333,13 +334,13 @@ impl SettingsApp {
                 (Page::Behaviour, Icon::Sliders, "Behaviour"),
                 (Page::Words, Icon::Text, "Words"),
                 (Page::Profiles, Icon::Layers, "Profiles"),
-                (Page::Ai, Icon::Sparkle, "AI"),
                 (Page::Voice, Icon::Speaker, "Voice"),
                 (Page::Lab, Icon::Flask, "Lab"),
+                (Page::Ai, Icon::Sparkle, "AI"),
                 (Page::T3, Icon::Prompt, "T3 Code"),
                 (Page::About, Icon::Info, "About"),
             ] {
-                if page == Page::T3 && !self.edit.lab.t3.is_on() {
+                if (page == Page::T3 && !self.edit.lab.t3.is_on()) || (page == Page::Ai && !self.edit.lab.ai_on()) {
                     continue;
                 }
                 if theme::nav_item(ui, icon, label, self.page == page) {
@@ -365,6 +366,12 @@ impl SettingsApp {
                     let (dot, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
                     ui.painter().circle_filled(dot.center(), 4.0, ACCENT);
                     ui.label(egui::RichText::new("Unsaved changes").color(ACCENT));
+                    let unfinished = self.unfinished_rows();
+                    if unfinished > 0 {
+                        let rows = if unfinished == 1 { "1 row on Words isn't" } else { &format!("{unfinished} rows on Words aren't") };
+                        ui.colored_label(ERROR, format!("{rows} complete"))
+                            .on_hover_text("Fill in both sides, and use every phrase only once. Until then such a row isn't saved.");
+                    }
                 } else {
                     ui.weak("All changes saved");
                 }
@@ -568,6 +575,10 @@ impl SettingsApp {
                 return;
             }
         }
+        // The paragraph window saves its own slider, maybe while this window was open.
+        if self.edit.paragraph_pause_seconds == self.saved.paragraph_pause_seconds {
+            self.edit.paragraph_pause_seconds = Settings::load().paragraph_pause_seconds;
+        }
         if let Err(e) = self.edit.save() {
             if login_changed {
                 if let Err(rollback) = crate::app::login::set_enabled(self.saved.start_at_login) {
@@ -578,35 +589,49 @@ impl SettingsApp {
             return;
         }
         self.saved = self.edit.clone();
+        self.shortcut_error = None;
         let _ = ipc::send(Command::Reload);
     }
 
     /// Writes the words and snippets in dictionary.json (keeping its replacements).
     fn save_words(&mut self) -> Result<()> {
-        let snippets: crate::text::cleanup::Snippets = self
-            .snippets
-            .iter()
-            .filter(|(p, t)| !p.trim().is_empty() && !t.is_empty())
-            .map(|(p, t)| (p.trim().to_string(), t.clone()))
-            .collect();
+        // Rows that were never filled in can go.
+        for rows in [&mut self.snippets, &mut self.commands] {
+            rows.retain(|(p, t)| !p.trim().is_empty() || !t.is_empty());
+        }
+        let (snippets, commands) = (complete_rows(&self.snippets), complete_rows(&self.commands));
+        let to_save = |rows: &Rows| rows.iter().map(|(p, t)| (p.trim().to_string(), t.clone())).collect();
         let mut dict = crate::text::cleanup::load_dictionary();
         dict.words = self.dictionary.lines().map(str::trim).filter(|w| !w.is_empty()).map(String::from).collect();
-        dict.snippets = snippets;
+        dict.snippets = to_save(&snippets);
         crate::text::cleanup::save_dictionary(&dict)?;
 
-        let commands: crate::text::cleanup::Commands = self
-            .commands
-            .iter()
-            .filter(|(p, t)| !p.trim().is_empty() && !t.is_empty())
-            .map(|(p, t)| (p.trim().to_string(), t.clone()))
-            .collect();
-        std::fs::write(config_dir().join("commands.json"), serde_json::to_string_pretty(&commands)?)?;
+        let as_saved: crate::text::cleanup::Commands = to_save(&commands);
+        crate::settings::write_json(&config_dir().join("commands.json"), &as_saved)?;
 
-        self.saved_snippets = self.snippets.clone();
+        // The other rows stay on the page, as changes that aren't saved.
+        self.saved_snippets = snippets;
         self.saved_dictionary = self.dictionary.clone();
-        self.saved_commands = self.commands.clone();
+        self.saved_commands = commands;
         Ok(())
     }
+
+    /// Rows with something in them that can't be saved like this.
+    fn unfinished_rows(&self) -> usize {
+        [&self.snippets, &self.commands]
+            .into_iter()
+            .map(|rows| rows.iter().filter(|(p, t)| !p.trim().is_empty() || !t.is_empty()).count() - complete_rows(rows).len())
+            .sum()
+    }
+}
+
+/// Spoken phrase and inserted text, as edited.
+type Rows = Vec<(String, String)>;
+
+/// The rows with both sides filled in; of rows with the same phrase only the first.
+fn complete_rows(rows: &Rows) -> Rows {
+    let mut seen = std::collections::HashSet::new();
+    rows.iter().filter(|(p, t)| !p.trim().is_empty() && !t.is_empty() && seen.insert(p.trim())).cloned().collect()
 }
 
 /// On/off switch.
@@ -667,4 +692,16 @@ fn open_path(path: &Path) {
     let _ = std::process::Command::new("open").arg(path).spawn();
     #[cfg(all(unix, not(target_os = "macos")))]
     let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_rows_with_both_sides_and_their_own_phrase_are_saved() {
+        let row = |p: &str, t: &str| (p.to_string(), t.to_string());
+        let rows = vec![row("sign off", "Regards"), row("half", ""), row(" ", "text"), row(" sign off ", "Bye"), row("", "")];
+        assert_eq!(complete_rows(&rows), [row("sign off", "Regards")]);
+    }
 }

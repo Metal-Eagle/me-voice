@@ -92,7 +92,7 @@ pub fn run(path: &str) -> Result<()> {
     let app = FixApp {
         original: text.clone(),
         text,
-        dictionary: cleanup::load_dictionary(),
+        diff: None,
         added: HashSet::new(),
         skipped: HashSet::new(),
         outcome: outcome.clone(),
@@ -125,7 +125,8 @@ pub fn run(path: &str) -> Result<()> {
 struct FixApp {
     original: String,
     text: String,
-    dictionary: Dictionary,
+    /// The edited text and how it differs from the original, worked out again only after an edit.
+    diff: Option<(String, Vec<Change>)>,
     /// Changes already added to the dictionary (keyed by `change_key`).
     added: HashSet<String>,
     /// Changes the user chose to skip.
@@ -155,18 +156,20 @@ impl FixApp {
                 let from = clean_word(&change.old).to_lowercase();
                 let to = clean_word(&change.new);
                 if !from.is_empty() && !to.is_empty() {
-                    self.dictionary.replacements.insert(from, to);
-                    self.save();
+                    self.teach(|d| {
+                        d.replacements.insert(from, to);
+                    });
                     self.added.insert(key.clone());
                 }
             }
             if ui.small_button("Add word").clicked() {
                 let word = clean_word(&change.new);
                 if !word.is_empty() {
-                    if !self.dictionary.words.contains(&word) {
-                        self.dictionary.words.push(word);
-                    }
-                    self.save();
+                    self.teach(|d| {
+                        if !d.words.contains(&word) {
+                            d.words.push(word);
+                        }
+                    });
                     self.added.insert(key.clone());
                 }
             }
@@ -176,8 +179,11 @@ impl FixApp {
         });
     }
 
-    fn save(&self) {
-        if let Err(e) = cleanup::save_dictionary(&self.dictionary) {
+    /// Changes the dictionary as it is on disk now: Settings may have saved it meanwhile.
+    fn teach(&self, change: impl FnOnce(&mut Dictionary)) {
+        let mut dictionary = cleanup::load_dictionary();
+        change(&mut dictionary);
+        if let Err(e) = cleanup::save_dictionary(&dictionary) {
             crate::app::log::write(&format!("dictionary: {e}"));
         }
     }
@@ -193,7 +199,10 @@ impl eframe::App for FixApp {
         crate::ui::text_menu::add(ui, egui::TextEdit::multiline(&mut self.text).desired_width(f32::INFINITY).desired_rows(7));
 
         theme::section_label(ui, "REMEMBER FOR NEXT TIME");
-        let changes = word_diff(&self.original, &self.text);
+        let changes = match self.diff.take() {
+            Some((text, changes)) if text == self.text => changes,
+            _ => word_diff(&self.original, &self.text),
+        };
         if changes.iter().all(|c| c.new.trim().is_empty()) {
             ui.weak("No changes yet. Edit a word above and it shows up here.");
         }
@@ -202,6 +211,7 @@ impl eframe::App for FixApp {
                 self.change_row(ui, change);
             }
         });
+        self.diff = Some((self.text.clone(), changes));
 
         ui.add_space(8.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

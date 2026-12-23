@@ -72,8 +72,10 @@ A menu on the left with these pages:
   - *Voice notes*: a shortcut adds what you say to a Markdown file (default `me-voice notes.md` in Documents).
   - *Read selection aloud*: a shortcut copies the selected text and reads it with the Kokoro voice (English). Press it again to stop.
   - *Try again, better*: a shortcut transcribes the last dictation again with a larger model and replaces the pasted text. Press it before you type anything else. The audio stays in memory only.
-  - *Say the format*: pause, then end with "as an email", "as a list", "in English" or "in Dutch", or say "format as a list" without a pause. Needs a provider on the AI page.
+  - *Say the format*: pause, then end with "as an email", "as a list", "in English" or "in Dutch", or say "format as a list" without a pause. Needs AI to be on, with a provider.
+  - *AI*: adds the **AI** page below to the menu.
   - *T3 Code* (Windows): adds the **T3 Code** page below to the menu.
+- **AI** (only while it is on in the Lab; whoever already used it keeps it on): the provider (a local server or the Claude CLI), clean-up of every dictation and its style, and what is read from the screen as context. The *AI command on selection* shortcut and the AI options of a profile also appear only while it is on. Off means nothing is sent to an AI and nothing is read from the screen.
 - **T3 Code** (only while it is on in the Lab): everything about T3 Code in one place.
   - *Now*: the threads that run, wait for you or finished today. **Open** shows the thread in T3 Code.
   - *Sending*: the **Dictate to T3 Code** shortcut works from any program; the card lists your threads and a number key picks one, 0 starts a new one. Also here: what happens when you dictate inside T3 Code itself, and **Send as me** (on by default), which starts messages with `$me` so the agent reads them as yours.

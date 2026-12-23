@@ -32,6 +32,10 @@ const SAY_FORMAT: Experiment = Experiment {
     title: "Say the format",
     description: "Pause, then end with \"as an email\", \"as a list\" or \"in English\", and the AI rewrites your text.",
 };
+const AI: Experiment = Experiment {
+    title: "AI",
+    description: "Cleans up your dictations and carries out spoken commands on selected text, with a local server or Claude. Adds an AI page to the menu with all its options.",
+};
 const T3_CODE: Experiment = Experiment {
     title: "T3 Code",
     description: "Dictate to your agents in T3 Code, hear what they are doing and answer them. Adds a T3 Code page to the menu with all its options.",
@@ -56,6 +60,13 @@ impl SettingsApp {
             })
             .response
             .on_disabled_hover_text(reason);
+        });
+
+        experiment(ui, &AI, |ui| {
+            let mut on = self.edit.lab.ai_on();
+            if toggle(ui, &mut on).changed() {
+                self.edit.lab.ai = Some(on);
+            }
         });
 
         experiment(ui, &CODE_WORDS, |ui| {
@@ -117,8 +128,8 @@ impl SettingsApp {
         experiment(ui, &SAY_FORMAT, |ui| {
             toggle(ui, &mut self.edit.lab.say_format);
         });
-        if self.edit.lab.say_format && self.edit.ai_provider == AiProvider::Off {
-            group(ui, |ui| hint(ui, "Choose a provider on the AI page first; without one nothing is rewritten."));
+        if self.edit.lab.say_format && (self.edit.ai_provider == AiProvider::Off || !self.edit.lab.ai_on()) {
+            group(ui, |ui| hint(ui, "Switch on AI above and choose a provider on its page first; without one nothing is rewritten."));
         }
 
         experiment(ui, &PAUSE_MUSIC, |ui| {

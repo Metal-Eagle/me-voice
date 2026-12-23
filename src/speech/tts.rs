@@ -279,7 +279,7 @@ impl Lexicon {
                 v.push(format!("{r}y"));
             }
             let b = rest.as_bytes();
-            if b.len() >= 2 && b[b.len() - 1] == b[b.len() - 2] {
+            if b.len() >= 2 && b[b.len() - 1].is_ascii() && b[b.len() - 1] == b[b.len() - 2] {
                 v.push(rest[..rest.len() - 1].to_string());
             }
             v
@@ -523,10 +523,10 @@ pub fn fill(template: &str, address: &str) -> String {
     template.replace("{a}", &if a.is_empty() { String::new() } else { format!(", {a}") })
 }
 
-/// Says `line` on a background thread if it's switched on. Returns false when it's off or
-/// Kokoro isn't there, so the caller can play a beep instead.
+/// Says `line` on a background thread if it's switched on. Returns false when it's off, on do
+/// not disturb or Kokoro isn't there, so the caller can play a beep instead.
 pub fn announce(line: Line, v: &crate::settings::VoiceSettings) -> bool {
-    if !line.enabled(v) || !installed() {
+    if !line.enabled(v) || !installed() || crate::speech::dnd::is_on() {
         return false;
     }
     say(line.text(v), v.clone());
@@ -769,6 +769,9 @@ fn synthesize(text: &str, v: &crate::settings::VoiceSettings) -> Result<Vec<f32>
     engine.as_mut().unwrap().1.synthesize(text, v.speed.clamp(0.5, 2.0))
 }
 
+/// Longest text, in bytes, that is kept after it was spoken.
+const CACHED_LINE: usize = 120;
+
 fn rendered(text: &str, v: &crate::settings::VoiceSettings) -> Result<std::sync::Arc<Vec<f32>>> {
     let text = &apply_pronunciations(text, &v.pronunciations);
     let voice = voice_id(v);
@@ -777,7 +780,10 @@ fn rendered(text: &str, v: &crate::settings::VoiceSettings) -> Result<std::sync:
         return Ok(s);
     }
     let samples = std::sync::Arc::new(synthesize(text, v)?);
-    CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, samples.clone());
+    // Answers that are read out are long and said once: a few MB each, kept for good.
+    if text.len() <= CACHED_LINE {
+        CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, samples.clone());
+    }
     Ok(samples)
 }
 
@@ -832,6 +838,8 @@ W = double you";
         assert_eq!(lex.word("boxes"), "bˈɑksᵻz");
         assert_eq!(lex.word("stops"), "stˈɑps");
         assert_eq!(lex.word("copied"), "kˈɑpid");
+        // Ends in a letter whose last two bytes are the same: may not be cut in half.
+        lex.word("\u{3041}d");
     }
 }
 

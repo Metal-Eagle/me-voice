@@ -226,14 +226,17 @@ impl App {
             route.text = with_selection(&route.text, &self.t3_selection);
         }
         if route.to == To::All {
-            let threads = t3_watch::working_threads();
-            if threads.is_empty() {
-                self.end_t3_choice();
-                notify("Not sent", "No thread is working now. \"Paste last dictation\" still has the text.");
-                return;
-            }
-            let message = Message { text: route.text, to: T3Target::Many(threads), worktree: false, model: None, steer: route.steer };
-            self.hold(Outgoing::Message(message));
+            self.end_t3_choice();
+            let (proxy, recording) = (self.proxy.clone(), self.recording_id);
+            std::thread::spawn(move || {
+                let threads = t3_watch::working_threads();
+                if threads.is_empty() {
+                    notify("Not sent", "No thread is working now. \"Paste last dictation\" still has the text.");
+                    return;
+                }
+                let message = Message { text: route.text, to: T3Target::Many(threads), worktree: false, model: None, steer: route.steer };
+                let _ = proxy.send_event(UserEvent::T3Send { recording, message });
+            });
             return;
         }
         let picked = if self.t3_picked { self.t3_target() } else { None };
@@ -253,6 +256,16 @@ impl App {
                 log::write("waiting for a T3 thread to be picked");
                 self.t3_waiting = Some((route, Instant::now() + PICK_TIMEOUT));
             }
+        }
+    }
+
+    /// The threads for a message are looked up. When a new dictation started meanwhile it goes
+    /// out right away, like any message that still waits for the cancel key then.
+    pub(super) fn on_t3_send(&mut self, recording: u64, message: Message) {
+        if recording == self.recording_id {
+            self.hold(Outgoing::Message(message));
+        } else {
+            self.send_now(Outgoing::Message(message));
         }
     }
 
@@ -279,6 +292,10 @@ impl App {
         self.set_cancel_key(false);
         self.done_label = "SENT";
         self.show_result_until = Some(Instant::now() + SHOW_RESULT);
+        self.send_now(out);
+    }
+
+    fn send_now(&self, out: Outgoing) {
         if std::env::var("ME_VOICE_NO_INSERT").as_deref() == Ok("1") {
             log::write("T3: not sent (ME_VOICE_NO_INSERT)");
             return;
@@ -317,8 +334,8 @@ impl App {
     }
 
     /// An agent asks something. Returns what to say, and whether to listen for the answer.
-    pub(super) fn on_question(&mut self, info: &t3_watch::ThreadInfo, ask: &Ask) -> (String, bool) {
-        let (Some(first), Some(thread)) = (ask.parts.first(), t3_mcp::find(&info.id)) else {
+    pub(super) fn on_question(&mut self, info: &t3_watch::ThreadInfo, ask: &Ask, thread: Option<&T3Thread>) -> (String, bool) {
+        let (Some(first), Some(thread)) = (ask.parts.first(), thread.cloned()) else {
             return (format!("{} has a question. Please answer it in T3 Code.", info.name), false);
         };
         // T3's CLI only answers a question with one part.
@@ -331,14 +348,30 @@ impl App {
         (text, true)
     }
 
+    /// A spoken reply to a thread on this machine that asked something: first looks up, next to
+    /// the event loop, whether the question is still open. Returns whether it was one.
+    pub(super) fn check_question(&self, thread: &str, text: &str) -> bool {
+        let Some(asking) = self.asking.get(thread).filter(|a| a.thread.machine.is_none()) else { return false };
+        let (proxy, thread, text, request) = (self.proxy.clone(), thread.to_string(), text.to_string(), asking.ask.request.clone());
+        std::thread::spawn(move || {
+            let open = t3_watch::still_open(&thread, &request);
+            let _ = proxy.send_event(UserEvent::T3Reply { thread, text, open });
+        });
+        true
+    }
+
+    /// It is known whether the question is still open.
+    pub(super) fn on_checked_reply(&mut self, thread: String, text: String, open: bool) {
+        if !open || !self.on_answer(&thread, &text) {
+            // Answered in T3 Code meanwhile: what was said may not become a new message.
+            self.asking.remove(&thread);
+            self.reply_and_listen("That question isn't open any more.".into(), &thread);
+        }
+    }
+
     /// A spoken reply to a thread whose question is open. Returns whether it was one.
     pub(super) fn on_answer(&mut self, thread: &str, text: &str) -> bool {
         let Some(mut asking) = self.asking.remove(thread) else { return false };
-        if asking.thread.machine.is_none() && !t3_watch::still_open(thread, &asking.ask.request) {
-            // Answered in T3 Code meanwhile: what was said may not become a new message.
-            self.reply_and_listen("That question isn't open any more.".into(), thread);
-            return true;
-        }
         let options_on = self.settings.lab.t3.read_options;
         let Some(part) = asking.ask.parts.get(asking.answers.len()).cloned() else { return false };
         let again = |app: &mut App, asking: Asking, text: String| {
@@ -394,10 +427,20 @@ impl App {
 
     /// A spoken reply that is a message for the same thread.
     pub(super) fn reply_to_thread(&mut self, thread: &str, message: String) {
-        if let Some(t) = t3_mcp::find(thread) {
-            self.live_text = message.clone();
-            self.hold(Outgoing::Message(Message { text: message, to: T3Target::Thread(t), worktree: false, model: None, steer: false }));
-        }
+        self.live_text = message.clone();
+        // When it can't be sent, "Paste last dictation" has it.
+        self.last_text = message.clone();
+        self.tray.set_last(&message);
+        let (proxy, recording, thread) = (self.proxy.clone(), self.recording_id, thread.to_string());
+        std::thread::spawn(move || {
+            let Some(t) = t3_mcp::find(&thread) else {
+                log::write("T3: the thread of this reply wasn't found");
+                notify("Not sent to T3 Code", "The thread wasn't found. \"Paste last dictation\" still has the text.");
+                return;
+            };
+            let message = Message { text: message, to: T3Target::Thread(t), worktree: false, model: None, steer: false };
+            let _ = proxy.send_event(UserEvent::T3Send { recording, message });
+        });
     }
 }
 

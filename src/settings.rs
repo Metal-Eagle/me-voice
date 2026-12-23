@@ -186,6 +186,9 @@ pub struct LabSettings {
     pub try_again_hotkey: String,
     /// Model for "try again"; empty = the largest downloaded one.
     pub try_again_model: String,
+    /// The AI page: clean-up, commands on selected text and screen context. `None` = never
+    /// chosen: `Settings::load` then switches it on when the AI is already in use.
+    pub ai: Option<bool>,
     pub t3: T3Settings,
 }
 
@@ -258,6 +261,10 @@ impl LabAction {
 }
 
 impl LabSettings {
+    pub fn ai_on(&self) -> bool {
+        self.ai == Some(true)
+    }
+
     pub fn hotkey(&self, action: LabAction) -> &str {
         match action {
             LabAction::VoiceNote => &self.voice_notes_hotkey,
@@ -465,6 +472,7 @@ impl Settings {
             .and_then(|s| serde_json::from_str::<Settings>(&s).ok())
             .unwrap_or_default()
             .with_t3_choice()
+            .with_ai_choice()
     }
 
     /// Whoever already sends dictations to T3 Code keeps that after the update that put T3 Code
@@ -477,12 +485,40 @@ impl Settings {
         self
     }
 
-    pub fn save(&self) -> Result<()> {
-        let path = settings_path();
-        fs::create_dir_all(path.parent().unwrap())?;
-        let json = serde_json::to_string_pretty(self)?;
-        fs::write(&path, json).with_context(|| format!("writing {}", path.display()))
+    /// Whoever already uses the AI or the screen context keeps it after the update that moved
+    /// them to the Lab.
+    fn with_ai_choice(mut self) -> Self {
+        let in_use = self.ai_provider != AiProvider::Off || self.context != ContextLevel::Off || self.context_clipboard;
+        self.lab.ai.get_or_insert(in_use);
+        self
     }
+
+    pub fn save(&self) -> Result<()> {
+        write_json(&settings_path(), self)
+    }
+}
+
+/// Writes a settings file in one go, so the other process never reads half of it. A file that
+/// is there but can't be read (a typo made by hand) was loaded as empty: it is kept as
+/// `<name>.broken` instead of being lost.
+pub fn write_json<T: Serialize + serde::de::DeserializeOwned>(path: &Path, value: &T) -> Result<()> {
+    let named = |extra: &str| path.with_file_name(format!("{}{extra}", path.file_name().unwrap_or_default().to_string_lossy()));
+    let write = || -> Result<()> {
+        fs::create_dir_all(path.parent().unwrap())?;
+        let json = serde_json::to_string_pretty(value)?;
+        if fs::read_to_string(path).is_ok_and(|old| !old.trim().is_empty() && serde_json::from_str::<T>(&old).is_err()) {
+            fs::copy(path, named(".broken"))?;
+        }
+        let partial = named(&format!(".{}.tmp", std::process::id()));
+        fs::write(&partial, &json)?;
+        if fs::rename(&partial, path).is_err() {
+            // Held open by another program, such as a virus scanner.
+            let _ = fs::remove_file(&partial);
+            fs::write(path, json)?;
+        }
+        Ok(())
+    };
+    write().with_context(|| format!("writing {}", path.display()))
 }
 
 #[cfg(test)]
@@ -528,10 +564,38 @@ mod tests {
     }
 
     #[test]
+    fn ai_is_on_only_for_who_already_uses_it() {
+        let on = |json: &str| serde_json::from_str::<Settings>(json).unwrap().with_ai_choice().lab.ai_on();
+        assert!(!on("{}"));
+        assert!(on("{\"aiProvider\":\"local\"}"));
+        assert!(on("{\"context\":\"window\"}"));
+        assert!(on("{\"contextClipboard\":true}"));
+        // Your own choice always wins.
+        assert!(!on("{\"aiProvider\":\"local\",\"lab\":{\"ai\":false}}"));
+        assert!(on("{\"lab\":{\"ai\":true}}"));
+    }
+
+    #[test]
     fn t3_extras_are_on_but_following_everything_is_not() {
         let t3 = serde_json::from_str::<Settings>("{\"lab\":{\"t3\":{\"steer\":false}}}").unwrap().lab.t3;
         assert!(!t3.steer && t3.say_where && t3.briefing && t3.cancel_window);
         assert!(!t3.follow_all);
+    }
+
+    #[test]
+    fn a_file_with_a_typo_is_kept_when_saving() {
+        let dir = std::env::temp_dir().join(format!("me-voice-json-{}", std::process::id()));
+        let path = dir.join("words.json");
+        let words = |w: &str| vec![w.to_string()];
+        write_json(&path, &words("one")).unwrap();
+        write_json(&path, &words("two")).unwrap();
+        // Only the file itself: no backup of a good file, no temporary file left behind.
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::write(&path, "[\"three\",").unwrap();
+        write_json(&path, &words("four")).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("words.json.broken")).unwrap(), "[\"three\",");
+        assert_eq!(serde_json::from_str::<Vec<String>>(&fs::read_to_string(&path).unwrap()).unwrap(), words("four"));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

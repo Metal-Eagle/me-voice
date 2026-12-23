@@ -73,6 +73,9 @@ const CHUNK_MEDIUM_SECONDS: usize = 8;
 const CHUNK_LONG_SECONDS: usize = 14;
 /// Force a split at the quietest dip in the last 3 s if someone speaks non-stop this long.
 const CHUNK_MAX_SECONDS: usize = 18;
+/// A pause this long may be the end: what was said since the last piece is transcribed already.
+/// Longer than the 200 ms of silence kept after speech, so the audio is the same after stop.
+const EARLY_PAUSE: Duration = Duration::from_millis(240);
 /// Characters of the text before a piece given to Whisper as a prompt, for continuity.
 const CHUNK_PROMPT_CHARS: usize = 200;
 /// How long the final text stays in the pill after pasting.
@@ -80,6 +83,8 @@ const SHOW_RESULT: Duration = Duration::from_millis(1800);
 /// First automatic update check after start, then every `UPDATE_EVERY`.
 const UPDATE_FIRST: Duration = Duration::from_secs(60);
 const UPDATE_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+/// Longer than this without answering to shortcuts or the tray is noticeable, so it is logged.
+const STALL: Duration = Duration::from_millis(400);
 
 enum UserEvent {
     HotKey(GlobalHotKeyEvent),
@@ -94,6 +99,12 @@ enum UserEvent {
     T3Elsewhere { recording: u64, threads: Vec<apps::T3Thread> },
     /// The agent's last message in a thread, asked for with "read it".
     T3Answer { thread: String, text: Option<String> },
+    /// A spoken reply to a thread with a question, and whether that question is still open.
+    T3Reply { thread: String, text: String, open: bool },
+    /// Something looked up to say about a thread, such as "status".
+    T3Say { thread: String, text: String },
+    /// A message whose thread had to be looked up first.
+    T3Send { recording: u64, message: apps::Message },
     Transcribed { recording: u64, result: Result<Dictation> },
     /// The text went to the AI; the pill shows it.
     Polishing,
@@ -175,6 +186,8 @@ struct App {
     chunk_start: usize,
     /// The piece being transcribed right now.
     chunk_job: Option<std::thread::JoinHandle<()>>,
+    /// The audio after the last piece, transcribed in a short pause in case you stop there.
+    early: Option<Early>,
     /// Screen context, once it has arrived from `context`.
     context_value: Option<Context>,
     quit_requested: bool,
@@ -353,6 +366,7 @@ pub fn run() -> Result<()> {
             }
         }
         let Some(app) = app.as_mut() else { return };
+        let (began, what) = (Instant::now(), event_name(&event));
         match event {
             Event::UserEvent(UserEvent::HotKey(e)) => app.on_hotkey(e),
             Event::UserEvent(UserEvent::Menu(e)) => {
@@ -381,6 +395,9 @@ pub fn run() -> Result<()> {
             Event::UserEvent(UserEvent::T3Found { recording, found }) => app.on_t3_found(recording, found),
             Event::UserEvent(UserEvent::T3Elsewhere { recording, threads }) => app.on_t3_elsewhere(recording, threads),
             Event::UserEvent(UserEvent::T3Answer { thread, text }) => app.on_t3_answer(thread, text),
+            Event::UserEvent(UserEvent::T3Reply { thread, text, open }) => app.on_checked_reply(thread, text, open),
+            Event::UserEvent(UserEvent::T3Say { thread, text }) => app.reply_and_listen(text, &thread),
+            Event::UserEvent(UserEvent::T3Send { recording, message }) => app.on_t3_send(recording, message),
             // A cancelled dictation is dropped.
             Event::UserEvent(UserEvent::Transcribed { recording, result }) if recording == app.recording_id => app.on_transcribed(result),
             Event::UserEvent(UserEvent::Polishing) => app.polishing = true,
@@ -427,7 +444,24 @@ pub fn run() -> Result<()> {
             app.hotkeys_dirty = false;
         }
         *control_flow = app.next_wake();
+        if began.elapsed() >= STALL {
+            log::write(&format!("the app was stuck for {} ms ({what})", began.elapsed().as_millis()));
+        }
     });
+}
+
+/// For the log line about a stall.
+fn event_name(event: &Event<UserEvent>) -> &'static str {
+    match event {
+        Event::UserEvent(UserEvent::HotKey(_)) => "shortcut",
+        Event::UserEvent(UserEvent::Menu(_) | UserEvent::Tray(_)) => "tray",
+        Event::UserEvent(UserEvent::Ipc(_)) => "command from another window",
+        Event::UserEvent(UserEvent::Started { .. }) => "microphone started",
+        Event::UserEvent(UserEvent::Transcribed { .. }) => "text ready",
+        Event::UserEvent(UserEvent::Watch(_)) => "T3 news",
+        Event::UserEvent(_) => "other news",
+        _ => "tick",
+    }
 }
 
 impl App {
@@ -467,6 +501,7 @@ impl App {
             chunks: Arc::new(Mutex::new(Vec::new())),
             chunk_start: 0,
             chunk_job: None,
+            early: None,
             context_value: None,
             show_result_until: None,
             clip_seconds: 0.0,
@@ -552,7 +587,12 @@ impl App {
             Err(e) => log::write(&format!("invalid shortcut {}: {e}", self.settings.hotkey)),
         }
         for extra in self.settings.extra_shortcuts.clone() {
-            if extra.action == ShortcutAction::DictateToT3 && !self.settings.lab.t3.is_on() {
+            let off = match extra.action {
+                ShortcutAction::DictateToT3 => !self.settings.lab.t3.is_on(),
+                ShortcutAction::Command => !self.settings.lab.ai_on(),
+                _ => false,
+            };
+            if off {
                 continue;
             }
             match extra.hotkey.parse::<HotKey>() {
@@ -911,6 +951,7 @@ impl App {
         self.chunks = Arc::new(Mutex::new(Vec::new()));
         self.chunk_start = 0;
         self.chunk_job = None;
+        self.early = None;
         self.polishing = false;
         log::write(&format!("listening after {} ms", pressed_at.elapsed().as_millis()));
         if stop {
@@ -951,6 +992,7 @@ impl App {
         self.retrying = false;
         self.reply_to = None;
         self.warm = None;
+        self.early = None;
         self.partial_abort.store(true, std::sync::atomic::Ordering::Relaxed);
         // Whatever still arrives for this dictation is dropped.
         self.recording_id = self.recording_id.wrapping_add(1);
@@ -960,6 +1002,14 @@ impl App {
         }
         self.end_t3_choice();
         self.tray.set_status(Status::Idle);
+        self.unload_right_away();
+    }
+
+    /// With "free memory" on 0 minutes the models go as soon as a dictation is over, however it ended.
+    fn unload_right_away(&self) {
+        if self.settings.unload_after_minutes == 0 {
+            unload_models(&self.transcriber);
+        }
     }
 
     fn stop_recording(&mut self) {
@@ -1002,6 +1052,7 @@ impl App {
             self.end_t3_choice();
             self.state = State::Idle;
             self.tray.set_status(Status::Idle);
+            self.unload_right_away();
             return;
         }
         self.last_audio = audio.map(|samples| LastAudio {
@@ -1029,6 +1080,7 @@ impl App {
             None => self.context.take(),
         };
         let warm = self.warm.take().unwrap_or_else(crate::text::polish::Warm::none);
+        let early = self.early.take();
         std::thread::spawn(move || {
             let started = Instant::now();
             power::set_priority(power::Priority::High);
@@ -1037,7 +1089,7 @@ impl App {
                 log::write(&format!("waited {:.2} s for the last piece", started.elapsed().as_secs_f32()));
             }
             let pieces = std::mem::take(&mut *pieces.lock().unwrap());
-            let result = finish(&settings, &transcriber, &pieces, &tail, command_mode, context, warm, &proxy);
+            let result = finish(&settings, &transcriber, &pieces, &tail, early, command_mode, context, warm, &proxy);
             power::set_priority(power::Priority::Normal);
             log::write(&format!(
                 "after stop: {:.1} s of audio left ({} pieces done while talking), ready in {:.2} s",
@@ -1117,10 +1169,8 @@ impl App {
         }
         // Abort any in-flight live preview so the chunk gets the speech engine immediately.
         self.partial_abort.store(true, std::sync::atomic::Ordering::Relaxed);
-        if self.context_value.is_none() {
-            self.context_value = self.context.as_ref().and_then(|rx| rx.try_recv().ok());
-        }
-        let hints = self.context_value.as_ref().map(|c| c.keywords(HINT_CHARS)).unwrap_or_default();
+        let hints = self.context_hints();
+        let early = self.early.take();
         let settings = self.active.clone();
         let transcriber = self.transcriber.clone();
         let chunks = self.chunks.clone();
@@ -1132,10 +1182,9 @@ impl App {
         };
         self.chunk_job = Some(std::thread::spawn(move || {
             power::set_priority(power::Priority::AboveNormal);
-            let previous = tail_chars(&chunks.lock().unwrap()[..index].join(" "), CHUNK_PROMPT_CHARS);
-            let prompt = join_prompt(&[&hints, &previous]);
+            let prompt = piece_prompt(&hints, &chunks.lock().unwrap()[..index]);
             let started = Instant::now();
-            match raw_text(&settings, &transcriber, &piece, false, None, &prompt) {
+            match piece_text(&settings, &transcriber, &piece, &prompt, early) {
                 Ok(text) => {
                     log::write(&format!(
                         "piece {} ({:.1} s) transcribed while talking in {:.2} s",
@@ -1149,6 +1198,42 @@ impl App {
             }
             power::set_priority(power::Priority::Normal);
         }));
+    }
+
+    /// Names from the screen for the prompt, once they are there.
+    fn context_hints(&mut self) -> String {
+        if self.context_value.is_none() {
+            self.context_value = self.context.as_ref().and_then(|rx| rx.try_recv().ok());
+        }
+        self.context_value.as_ref().map(|c| c.keywords(HINT_CHARS)).unwrap_or_default()
+    }
+
+    /// In a short pause, transcribes what came after the last piece. When you stop there, or the
+    /// pause turns out to end a piece, the text is ready or nearly so.
+    fn maybe_start_early(&mut self) {
+        // Without trimming, every moment of silence would make it different audio.
+        if !self.active.transcribe_while_talking || !self.active.trim_silence || self.active.low_power || self.command_mode {
+            return;
+        }
+        if self.chunk_job.as_ref().is_some_and(|j| !j.is_finished()) || self.early.as_ref().is_some_and(Early::is_running) {
+            return;
+        }
+        let State::Recording { rec, .. } = &self.state else { return };
+        let level = self.active.silence_level;
+        let Some(quiet) = rec.silent_for(level).filter(|q| *q >= EARLY_PAUSE) else { return };
+        let speech_end = ((rec.seconds() - quiet.as_secs_f32()).max(0.0) * SAMPLE_RATE as f32) as usize;
+        // Nothing new since the last piece, or since the last early run (give or take a frame or two).
+        let done = self.early.as_ref().map_or(0, |e| e.speech_end + SAMPLE_RATE / 20).max(self.chunk_start);
+        if speech_end <= done {
+            return;
+        }
+        let audio = audio::trim_silence(&rec.snapshot_from(self.chunk_start), level);
+        if audio.len() < SAMPLE_RATE * MIN_CLIP.as_millis() as usize / 1000 {
+            return;
+        }
+        let hints = self.context_hints();
+        let prompt = piece_prompt(&hints, &self.chunks.lock().unwrap());
+        self.early = Some(Early::start(self.active.clone(), self.transcriber.clone(), audio, prompt, speech_end));
     }
 
     fn on_transcribed(&mut self, result: Result<Dictation>) {
@@ -1171,6 +1256,7 @@ impl App {
                 Ok(Dictation { text, .. }) => self.on_reply(thread, text),
                 Err(e) => log::write(&format!("reply: {e}")),
             }
+            self.unload_right_away();
             return;
         }
         match result {
@@ -1240,9 +1326,7 @@ impl App {
                 log::write(&e.to_string());
             }
         }
-        if self.settings.unload_after_minutes == 0 {
-            unload_models(&self.transcriber);
-        }
+        self.unload_right_away();
     }
 
     /// Lab "Try again, better": transcribes the last dictation again with a larger model.
@@ -1276,7 +1360,7 @@ impl App {
             power::set_priority(power::Priority::High);
             let warm = crate::text::polish::warm_up(&settings, false, &settings.ai_style);
             let trimmed = if settings.trim_silence { audio::trim_silence(&samples, settings.silence_level) } else { samples.to_vec() };
-            let result = finish(&settings, &transcriber, &[], &trimmed, false, None, warm, &proxy);
+            let result = finish(&settings, &transcriber, &[], &trimmed, None, false, None, warm, &proxy);
             power::set_priority(power::Priority::Normal);
             let _ = proxy.send_event(UserEvent::Transcribed { recording, result });
         });
@@ -1321,9 +1405,7 @@ impl App {
                 }
             }
         }
-        if self.settings.unload_after_minutes == 0 {
-            unload_models(&self.transcriber);
-        }
+        self.unload_right_away();
     }
 
     /// Lab "Pause music": other apps are paused exactly as long as the microphone is open.
@@ -1363,8 +1445,8 @@ impl App {
                 (Line::StillWorking, text, None)
             }
             NeedsOk(t) => (Line::NeedsOk, format!("{} needs your OK. Please approve it in T3 Code.", t.name), None),
-            Question(t, ask) => {
-                let (text, listen) = self.on_question(t, ask);
+            Question(t, ask, thread) => {
+                let (text, listen) = self.on_question(t, ask, thread.as_ref());
                 (Line::Question, text, listen.then(|| t.id.clone()))
             }
             Finished(t) => (Line::Finished, a(&format!("{} is finished{{a}}. Shall I read you the answer?", t.name)), Some(t.id.clone())),
@@ -1463,6 +1545,9 @@ impl App {
     /// Acts on a spoken reply: a command, or a message for the thread.
     fn on_reply(&mut self, thread: String, text: String) {
         use crate::text::speakable::{parse_reply, Reply};
+        if self.check_question(&thread, &text) {
+            return;
+        }
         if self.on_answer(&thread, &text) {
             return;
         }
@@ -1477,7 +1562,12 @@ impl App {
                 self.reply_and_listen(last, &thread);
             }
             Reply::Stop => crate::speech::tts::stop(),
-            Reply::Status => self.reply_and_listen(t3_watch::status_text(), &thread),
+            Reply::Status => {
+                let proxy = self.proxy.clone();
+                std::thread::spawn(move || {
+                    let _ = proxy.send_event(UserEvent::T3Say { thread, text: t3_watch::status_text() });
+                });
+            }
             Reply::End => {
                 self.reading = None;
                 crate::speech::tts::say(crate::speech::tts::fill("Very good{a}.", &v.address), v);
@@ -1628,6 +1718,7 @@ impl App {
         }
         if phase == Phase::Listening {
             self.maybe_start_chunk();
+            self.maybe_start_early();
             self.maybe_start_partial();
         }
     }
@@ -1677,7 +1768,7 @@ impl App {
             return;
         }
         // The piece that ends up in the text goes first; the preview waits for it.
-        if self.chunk_job.as_ref().is_some_and(|j| !j.is_finished()) {
+        if self.chunk_job.as_ref().is_some_and(|j| !j.is_finished()) || self.early.as_ref().is_some_and(Early::is_running) {
             return;
         }
         // Nothing new to recognise while you're silent: skip the work.

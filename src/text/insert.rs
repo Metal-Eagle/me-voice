@@ -69,12 +69,43 @@ pub fn undo() -> Result<()> {
     shortcut('z').map_err(|e| anyhow!("undo: {e}"))
 }
 
+/// What was on the clipboard before me-voice used it.
+enum Previous {
+    Text(String),
+    Image(arboard::ImageData<'static>),
+    Files(Vec<std::path::PathBuf>),
+}
+
+impl Previous {
+    fn read(clipboard: &mut Clipboard) -> Option<Previous> {
+        if let Ok(text) = clipboard.get_text() {
+            return Some(Previous::Text(text));
+        }
+        if let Ok(image) = clipboard.get_image() {
+            return Some(Previous::Image(image));
+        }
+        clipboard.get().file_list().ok().filter(|files| !files.is_empty()).map(Previous::Files)
+    }
+
+    fn put_back(self, clipboard: &mut Clipboard) -> Result<(), arboard::Error> {
+        match self {
+            Previous::Text(text) => clipboard.set_text(text),
+            Previous::Image(image) => clipboard.set_image(image),
+            Previous::Files(files) => {
+                // Unlike text and images, files are added to what is there.
+                clipboard.clear()?;
+                clipboard.set().file_list(&files)
+            }
+        }
+    }
+}
+
 /// Copies the selected text of the focused app (Ctrl+C) and puts the old clipboard back.
 /// Empty when nothing is selected.
 pub fn copy_selection() -> Result<String> {
     wait_for_keys_released(Duration::from_millis(1500));
     let mut clipboard = Clipboard::new()?;
-    let previous = clipboard.get_text().ok();
+    let previous = Previous::read(&mut clipboard);
     let _ = clipboard.clear();
     shortcut('c').map_err(|e| anyhow!("copy: {e}"))?;
     // Apps put the selection on the clipboard a little later; wait for it briefly.
@@ -88,14 +119,16 @@ pub fn copy_selection() -> Result<String> {
         }
     }
     if let Some(previous) = previous {
-        let _ = clipboard.set_text(previous);
+        if let Err(e) = previous.put_back(&mut clipboard) {
+            crate::app::log::write(&format!("clipboard not put back: {e}"));
+        }
     }
     Ok(selection)
 }
 
 fn paste(enigo: &mut Enigo, text: &str, press_enter: bool) -> Result<()> {
     let mut clipboard = Clipboard::new()?;
-    let previous = clipboard.get_text().ok();
+    let previous = Previous::read(&mut clipboard);
     clipboard.set_text(text)?;
     // On Windows SetClipboardData is synchronous; a short settle is enough before Ctrl+V.
     let settle = if cfg!(target_os = "windows") { Duration::from_millis(10) } else { Duration::from_millis(40) };
@@ -115,7 +148,9 @@ fn paste(enigo: &mut Enigo, text: &str, press_enter: bool) -> Result<()> {
     if let Some(previous) = previous {
         // Only restore if nobody else changed the clipboard in the meantime.
         if clipboard.get_text().ok().as_deref() == Some(text) {
-            let _ = clipboard.set_text(previous);
+            if let Err(e) = previous.put_back(&mut clipboard) {
+                crate::app::log::write(&format!("clipboard not put back: {e}"));
+            }
         }
     }
     Ok(())
@@ -174,4 +209,41 @@ fn wait_for_keys_released(max: Duration) {
     }
     #[cfg(not(target_os = "windows"))]
     let _ = (max, Instant::now());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Overwrites the clipboard, so it only runs when asked for: `cargo test -- --ignored clipboard`.
+    #[test]
+    #[ignore]
+    fn the_clipboard_comes_back_as_it_was() {
+        let mut clipboard = Clipboard::new().unwrap();
+        let dictate = |clipboard: &mut Clipboard| {
+            let previous = Previous::read(clipboard).unwrap();
+            clipboard.set_text("dictated").unwrap();
+            assert_eq!(clipboard.get_text().unwrap(), "dictated");
+            previous.put_back(clipboard).unwrap();
+        };
+
+        clipboard.set_text("old text").unwrap();
+        dictate(&mut clipboard);
+        assert_eq!(clipboard.get_text().unwrap(), "old text");
+
+        let pixels: Vec<u8> = (0..6u8).flat_map(|i| [i * 40, 10, 200 - i, 255]).collect();
+        clipboard.set_image(arboard::ImageData { width: 3, height: 2, bytes: pixels.clone().into() }).unwrap();
+        dictate(&mut clipboard);
+        let image = clipboard.get_image().unwrap();
+        assert_eq!((image.width, image.height, image.bytes.into_owned()), (3, 2, pixels));
+        assert!(clipboard.get_text().is_err());
+
+        let file = std::env::current_exe().unwrap();
+        clipboard.clear().unwrap();
+        clipboard.set().file_list(&[&file]).unwrap();
+        dictate(&mut clipboard);
+        let files = clipboard.get().file_list().unwrap();
+        assert_eq!(files.iter().map(|f| f.file_name()).collect::<Vec<_>>(), [file.file_name()]);
+        assert!(clipboard.get_text().is_err());
+    }
 }

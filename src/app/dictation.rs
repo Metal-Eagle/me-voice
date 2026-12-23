@@ -132,6 +132,62 @@ pub(super) fn tail_chars(text: &str, n: usize) -> String {
     text.chars().skip(count.saturating_sub(n)).collect()
 }
 
+/// The prompt for the next piece: names from the screen and the end of the text before it.
+pub(super) fn piece_prompt(hints: &str, before: &[String]) -> String {
+    let before: Vec<&str> = before.iter().map(String::as_str).filter(|t| !t.is_empty()).collect();
+    join_prompt(&[hints, &tail_chars(&before.join(" "), CHUNK_PROMPT_CHARS)])
+}
+
+/// The audio since the last piece, transcribed during a short pause because you may be about to
+/// stop. Only used when nothing was said after it: then the trimmed audio is exactly the same,
+/// and so is the text. Dropping it stops the work (Whisper) or lets it finish unused (Parakeet).
+pub(super) struct Early {
+    audio: Arc<Vec<f32>>,
+    prompt: String,
+    /// 16 kHz sample where the speech ended.
+    pub(super) speech_end: usize,
+    abort: Arc<std::sync::atomic::AtomicBool>,
+    job: Option<std::thread::JoinHandle<Result<String>>>,
+}
+
+impl Early {
+    pub(super) fn start(settings: Settings, transcriber: Arc<Mutex<Transcriber>>, audio: Vec<f32>, prompt: String, speech_end: usize) -> Self {
+        let audio = Arc::new(audio);
+        let abort = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let job = {
+            let (audio, prompt, abort) = (audio.clone(), prompt.clone(), abort.clone());
+            std::thread::spawn(move || raw_text(&settings, &transcriber, &audio, false, Some(abort), &prompt))
+        };
+        Self { audio, prompt, speech_end, abort, job: Some(job) }
+    }
+
+    pub(super) fn is_running(&self) -> bool {
+        self.job.as_ref().is_some_and(|j| !j.is_finished())
+    }
+
+    /// The text when it was made from exactly this audio and prompt (waits for it if needed).
+    fn text_for(mut self, audio: &[f32], prompt: &str) -> Option<String> {
+        if self.audio.as_slice() != audio || self.prompt != prompt {
+            return None;
+        }
+        self.job.take()?.join().ok()?.ok()
+    }
+}
+
+impl Drop for Early {
+    fn drop(&mut self) {
+        self.abort.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// `raw_text` with the main model, or the text that was already made early from the same audio.
+pub(super) fn piece_text(settings: &Settings, transcriber: &Mutex<Transcriber>, audio: &[f32], prompt: &str, early: Option<Early>) -> Result<String> {
+    match early.and_then(|e| e.text_for(audio, prompt)) {
+        Some(text) => Ok(text),
+        None => raw_text(settings, transcriber, audio, false, None, prompt),
+    }
+}
+
 /// Most characters of screen context: in Whisper's prompt (it only reads about 224 tokens),
 /// and in the AI prompt.
 pub(super) const HINT_CHARS: usize = 200;
@@ -160,6 +216,7 @@ pub(super) fn finish(
     transcriber: &Mutex<Transcriber>,
     pieces: &[String],
     tail: &[f32],
+    early: Option<Early>,
     command_mode: bool,
     context: Option<std::sync::mpsc::Receiver<Context>>,
     warm: crate::text::polish::Warm,
@@ -175,10 +232,17 @@ pub(super) fn finish(
     // The pieces done while talking, then the rest (with the text before it as a prompt).
     let mut raw: Vec<String> = pieces.iter().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
     if !tail.is_empty() {
-        let before = tail_chars(&raw.join(" "), CHUNK_PROMPT_CHARS);
-        let prompt = join_prompt(&[&context.keywords(HINT_CHARS), &before]);
+        let prompt = piece_prompt(&context.keywords(HINT_CHARS), &raw);
         let started = Instant::now();
-        let last = raw_text(settings, transcriber, tail, false, None, &prompt)?;
+        let last = match piece_text(settings, transcriber, tail, &prompt, early) {
+            Ok(text) => text,
+            // Never lose what was already transcribed while talking.
+            Err(e) if !raw.is_empty() => {
+                log::write(&format!("the last piece failed, using the text before it: {e}"));
+                String::new()
+            }
+            Err(e) => return Err(e),
+        };
         log::write(&format!(
             "transcribed the last {:.1} s in {:.2} s",
             tail.len() as f32 / SAMPLE_RATE as f32,
@@ -324,6 +388,31 @@ mod tests {
         assert_eq!(id(better_of(all(), &used, "big")), Some("big".into()));
         assert_eq!(id(better_of(all(), &used, "english")), Some("bigger".into()));
         assert_eq!(id(better_of(vec![model("tiny", 1, "nl")], &used, "")), None);
+    }
+
+    #[test]
+    fn early_text_is_only_used_for_the_same_audio_and_prompt() {
+        let early = || Early {
+            audio: Arc::new(vec![0.1, 0.2]),
+            prompt: "Anna".into(),
+            speech_end: 2,
+            abort: Default::default(),
+            job: Some(std::thread::spawn(|| Ok("hello".into()))),
+        };
+        assert_eq!(early().text_for(&[0.1, 0.2], "Anna").as_deref(), Some("hello"));
+        assert_eq!(early().text_for(&[0.1, 0.2, 0.3], "Anna"), None);
+        assert_eq!(early().text_for(&[0.1, 0.2], ""), None);
+        // Not needed any more: told to stop.
+        let unused = early();
+        let abort = unused.abort.clone();
+        drop(unused);
+        assert!(abort.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn piece_prompt_skips_empty_pieces() {
+        assert_eq!(piece_prompt("Anna", &["One.".into(), String::new(), "Two.".into()]), "Anna, One. Two.");
+        assert_eq!(piece_prompt("", &[]), "");
     }
 
     #[test]

@@ -64,7 +64,7 @@ pub fn start(microphone: Option<&str>) -> Result<Recording> {
     };
     let stored_rate = if decimate > 1 { target } else { input_rate };
     let buffer = Arc::new(Mutex::new(Vec::with_capacity(stored_rate as usize * 30)));
-    let on_error = |e: cpal::Error| eprintln!("audio error: {e}");
+    let on_error = |e: cpal::Error| crate::app::log::write(&format!("microphone: {e}"));
 
     let stream = match supported.sample_format() {
         SampleFormat::F32 => {

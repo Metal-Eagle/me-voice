@@ -93,7 +93,8 @@ pub enum WatchEvent {
     Working(ThreadInfo),
     StillWorking(Vec<ThreadInfo>),
     NeedsOk(ThreadInfo),
-    Question(ThreadInfo, Ask),
+    /// With the thread to answer, when it was found.
+    Question(ThreadInfo, Ask, Option<T3Thread>),
     Finished(ThreadInfo),
     Failed(ThreadInfo),
 }
@@ -148,9 +149,11 @@ struct Inner {
     status: Vec<(ThreadInfo, &'static str)>,
     /// Events from threads on other machines, waiting to be told.
     elsewhere: Vec<WatchEvent>,
+    /// How often everything was forgotten: what a poll had in hand then is forgotten too.
+    stops: u32,
 }
 
-static STATE: Mutex<Inner> = Mutex::new(Inner { watches: Vec::new(), status: Vec::new(), elsewhere: Vec::new() });
+static STATE: Mutex<Inner> = Mutex::new(Inner { watches: Vec::new(), status: Vec::new(), elsewhere: Vec::new(), stops: 0 });
 static WAKE: Condvar = Condvar::new();
 static ALL: AtomicBool = AtomicBool::new(false);
 
@@ -172,6 +175,7 @@ pub fn stop() {
     s.watches.clear();
     s.status.clear();
     s.elsewhere.clear();
+    s.stops = s.stops.wrapping_add(1);
 }
 
 /// Follows a thread on another machine that was just sent to. `before` is its last run before that.
@@ -197,7 +201,7 @@ pub fn watch_elsewhere(thread: T3Thread, before: String) {
                 match crate::app::t3_mcp::question(&thread) {
                     Ok(Some(ask)) if ask.request != asked => {
                         asked = ask.request.clone();
-                        events.push(WatchEvent::Question(info.clone(), ask));
+                        events.push(WatchEvent::Question(info.clone(), ask, Some(thread.clone())));
                     }
                     Ok(None) if asked != "ok" => {
                         asked = "ok".into();
@@ -437,17 +441,41 @@ fn run(on_event: impl Fn(WatchEvent), still_every: impl Fn() -> u32) {
             looked = Some(Instant::now());
         }
         let every = still_every();
-        let events = {
+        // T3's database and window can take seconds to answer. The app itself needs the lock too,
+        // so it is only held to take the watches out and to put them back.
+        let mut polled = {
             let mut s = state();
             if s.watches.is_empty() {
                 continue;
             }
-            poll(&mut s, every, Instant::now())
+            Inner { watches: std::mem::take(&mut s.watches), status: Vec::new(), elsewhere: Vec::new(), stops: s.stops }
         };
-        for event in events {
-            on_event(event);
+        let events = poll(&mut polled, every, Instant::now());
+        if put_back(&mut state(), polled, ALL.load(Ordering::Relaxed)) {
+            events.into_iter().for_each(&on_event);
         }
     }
+}
+
+/// Puts the watches back after a poll, next to what was added meanwhile. Returns false when
+/// everything was forgotten during the poll.
+fn put_back(s: &mut Inner, polled: Inner, all: bool) -> bool {
+    if s.stops != polled.stops {
+        return false;
+    }
+    s.status = polled.status;
+    let added = std::mem::replace(&mut s.watches, polled.watches);
+    for w in added {
+        match s.watches.iter_mut().find(|known| known.id.is_some() && known.id == w.id) {
+            // Sent to while it was already followed: from here on everything is told.
+            Some(known) => known.found = false,
+            None => s.watches.push(w),
+        }
+    }
+    if !all {
+        s.watches.retain(|w| !w.found);
+    }
+    true
 }
 
 /// Starts following every thread that runs and isn't followed yet.
@@ -476,7 +504,7 @@ fn find_all(first: bool) {
     }
 }
 
-/// One poll over every watch. Runs under the state lock; the events are delivered after it is released.
+/// One poll over every watch, taken out of the shared state. The events are delivered afterwards.
 fn poll(s: &mut Inner, still_every: u32, now: Instant) -> Vec<WatchEvent> {
     let mut events = Vec::new();
     let Some(db) = Db::open() else {
@@ -644,7 +672,7 @@ fn check(db: &Db, w: &mut Watch, now: Instant, events: &mut Vec<WatchEvent>) -> 
                 crate::app::log::write(&format!("T3 watch: question: {e:#}"));
                 Vec::new()
             });
-            WatchEvent::Question(info.clone(), Ask { request: request.clone(), parts })
+            WatchEvent::Question(info.clone(), Ask { request: request.clone(), parts }, crate::app::t3_mcp::find(&id))
         } else {
             WatchEvent::NeedsOk(info.clone())
         };
@@ -951,8 +979,27 @@ mod tests {
         w.name = "T".into();
         let mut events = Vec::new();
         check(&Db(conn), &mut w, Instant::now(), &mut events).unwrap();
-        let asked: Vec<_> = events.iter().filter_map(|e| if let WatchEvent::Question(_, ask) = e { Some(ask.request.as_str()) } else { None }).collect();
+        let asked: Vec<_> = events.iter().filter_map(|e| if let WatchEvent::Question(_, ask, _) = e { Some(ask.request.as_str()) } else { None }).collect();
         assert_eq!(asked, ["after"]);
+    }
+
+    #[test]
+    fn what_changes_during_a_poll_is_kept() {
+        let watch = |id: &str, found: bool| Watch { found, ..Watch::new(Some(id.into()), None, 0) };
+        let inner = |watches: Vec<Watch>, stops: u32| Inner { watches, status: Vec::new(), elsewhere: Vec::new(), stops };
+        let left = |s: &Inner| -> Vec<(String, bool)> { s.watches.iter().map(|w| (w.id.clone().unwrap(), w.found)).collect() };
+        // Meanwhile "a" was sent to and "c" is new.
+        let mut s = inner(vec![watch("a", false), watch("c", false)], 0);
+        assert!(put_back(&mut s, inner(vec![watch("a", true), watch("b", true)], 0), true));
+        assert_eq!(left(&s), [("a".into(), false), ("b".into(), true), ("c".into(), false)]);
+        // "All my threads" was switched off meanwhile.
+        let mut s = inner(Vec::new(), 0);
+        assert!(put_back(&mut s, inner(vec![watch("a", false), watch("b", true)], 0), false));
+        assert_eq!(left(&s), [("a".into(), false)]);
+        // T3 Code was switched off meanwhile.
+        let mut s = inner(Vec::new(), 1);
+        assert!(!put_back(&mut s, inner(vec![watch("a", false)], 0), true));
+        assert!(s.watches.is_empty());
     }
 
     #[test]

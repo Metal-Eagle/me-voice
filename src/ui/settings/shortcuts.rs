@@ -51,6 +51,7 @@ impl SettingsApp {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     self.key_button(ui, Capture::Extra(i));
+                    let ai_on = self.edit.lab.ai_on();
                     let extra = &mut self.edit.extra_shortcuts[i];
                     egui::ComboBox::from_id_salt(("extra-action", i))
                         .selected_text(action_label(&extra.action))
@@ -71,7 +72,7 @@ impl SettingsApp {
                             if ui.selectable_label(extra.action == ShortcutAction::Paragraph, "Dictate paragraph").clicked() {
                                 extra.action = ShortcutAction::Paragraph;
                             }
-                            if ui.selectable_label(extra.action == ShortcutAction::Command, "AI command on selection").clicked() {
+                            if ai_on && ui.selectable_label(extra.action == ShortcutAction::Command, "AI command on selection").clicked() {
                                 extra.action = ShortcutAction::Command;
                             }
                             if ui.selectable_label(extra.action == ShortcutAction::DoNotDisturb, "Do not disturb on/off").clicked() {
@@ -85,6 +86,9 @@ impl SettingsApp {
                         remove = Some(i);
                     }
                 });
+                if self.edit.extra_shortcuts[i].action == ShortcutAction::Command && !self.edit.lab.ai_on() {
+                    ui.colored_label(ORANGE, "Does nothing while AI is off on the Lab page.");
+                }
                 if let Some(warning) = self.shortcut_conflict(i) {
                     ui.colored_label(ERROR, warning);
                 }
@@ -116,8 +120,9 @@ impl SettingsApp {
             .extra_shortcuts
             .iter()
             .enumerate()
-            // A T3 Code shortcut does nothing while T3 Code is off.
+            // A T3 Code or AI shortcut does nothing while that is off in the Lab.
             .filter(|(_, e)| e.action != ShortcutAction::DictateToT3 || self.edit.lab.t3.is_on())
+            .filter(|(_, e)| e.action != ShortcutAction::Command || self.edit.lab.ai_on())
             .any(|(j, e)| j != i && e.hotkey.parse::<global_hotkey::hotkey::HotKey>().is_ok_and(|hk| hk.id() == id));
         same_as_other.then_some("Already used by another shortcut.")
     }

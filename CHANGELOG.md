@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.10.0 - 2026-12-23
+
+- Changed: **AI** is now an experiment on the Lab page. Switched on, the **AI** page appears in the menu. It stays on if you already use an AI provider, or screen or clipboard context; off means no AI shortcuts and no AI options in profiles.
+- Faster: what you said is already transcribed during a short pause, so the text is often ready when you press stop. How much depends on the pause: with 0.35 to 0.5 s before stop the wait went from 0.22 to 0.07 s. Without a pause nothing changes.
+- Fixed (T3 Code): me-voice could get stuck for seconds while T3 Code's database was locked. When it still gets stuck, the log now says for how long and at what.
+- Fixed: an image or copied files on the clipboard come back after a dictation, like text already did.
+- Fixed: half-filled snippets and voice commands were dropped on Save without a word. They now stay on the page, and the window says that they aren't saved yet. The same goes for a phrase that is used twice.
+- Fixed: a typo in `settings.json`, `dictionary.json` or `commands.json` meant that the next Save wiped the file. The old one is now kept as `<name>.broken`.
+- Fixed: real words were removed as filler words: "er" and "um" in other languages than English, and "mm" in "5 mm".
+- Fixed: when the last part of a dictation failed, the rest was lost too.
+- Fixed: "Paste last dictation" didn't have a spoken reply to T3 Code that couldn't be sent.
+- Fixed: "Fix last dictation" could overwrite words that were changed in Settings meanwhile.
+- Fixed: a rare word could crash the voice, and long answers that were read out stayed in memory.
+- Fixed: "free memory after 0 minutes" did nothing after a cancelled dictation or a spoken reply.
+
 ## 2.9.1 - 2026-12-22
 
 - Fixed: downloading **Parakeet** failed with a checksum error, because its files on Hugging Face were replaced. me-voice now downloads a fixed version.

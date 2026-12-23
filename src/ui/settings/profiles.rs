@@ -98,6 +98,7 @@ impl SettingsApp {
         let models: Vec<(String, String)> = self.models.iter().map(|m| (m.id.clone(), m.name.clone())).collect();
 
         theme::section_label(ui, "CHANGES FROM DEFAULT");
+        let ai_on = self.edit.lab.ai_on();
         group(ui, |ui| {
             let o = &mut self.edit.profiles[index].overrides;
             setting_row(ui, "Language", "", |ui| override_combo(ui, "profile-language", &mut o.language, &languages));
@@ -121,6 +122,9 @@ impl SettingsApp {
             setting_row(ui, "Spoken formatting", "", |ui| {
                 override_combo(ui, "profile-formatting", &mut o.spoken_formatting, &on_off("On", "Off"));
             });
+            if !ai_on {
+                return;
+            }
             setting_row(ui, "AI clean-up", "Needs a provider on the AI page.", |ui| {
                 override_combo(ui, "profile-ai", &mut o.ai_polish, &on_off("On", "Off"));
             });

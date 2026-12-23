@@ -1,6 +1,6 @@
 //! Per-app profiles: settings that change depending on the app in front.
 
-use crate::settings::{Profile, ProfileOverrides, Settings};
+use crate::settings::{AiProvider, ContextLevel, Profile, ProfileOverrides, Settings};
 
 /// The settings to use for one dictation: the user's settings with the matching profile's
 /// changes applied. `forced` (a profile name, from an extra shortcut) wins over `app`.
@@ -8,6 +8,13 @@ pub fn effective(settings: &Settings, app: Option<&str>, forced: Option<&str>) -
     let mut out = settings.clone();
     if let Some(profile) = matching(settings, app, forced) {
         apply(&mut out, &profile.overrides);
+    }
+    if !out.lab.ai_on() {
+        // Off in the Lab: nothing goes to an AI and nothing is read from the screen, whatever
+        // the AI page was set to.
+        out.ai_provider = AiProvider::Off;
+        out.context = ContextLevel::Off;
+        out.context_clipboard = false;
     }
     out
 }
@@ -67,6 +74,15 @@ fn apply(settings: &mut Settings, o: &ProfileOverrides) {
 mod tests {
     use super::*;
     use crate::settings::InsertMode;
+
+    #[test]
+    fn ai_does_nothing_while_it_is_off_in_the_lab() {
+        let mut s = Settings { ai_provider: AiProvider::ClaudeCli, context: ContextLevel::Text, context_clipboard: true, ..Default::default() };
+        let e = effective(&s, None, None);
+        assert_eq!((e.ai_provider, e.context, e.context_clipboard), (AiProvider::Off, ContextLevel::Off, false));
+        s.lab.ai = Some(true);
+        assert_eq!(effective(&s, None, None), s);
+    }
 
     fn settings() -> Settings {
         let chat = Profile {
