@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.12.0 - 2026-12-23
+
+- New: **Fix last dictation** learns by itself. Correct a misheard name, click **Paste fixed text**, and me-voice remembers it for next time. A small note says what was remembered, with **Undo**.
+  - It still asks for ordinary words, capitals only and numbers, and when you use the old word in other dictations too. A rewritten sentence teaches nothing by itself.
+- Includes everything from 2.11.0 below (it was not published on GitHub): **Weak microphone** on the Lab page, for a laptop with a noisy or soft microphone.
+
 ## 2.11.0 - 2026-12-23
 
 - New (Lab): **Weak microphone**, for a laptop with a noisy or soft microphone. me-voice now hears when you pause through fan noise and hiss, so silence is trimmed, text comes while you talk and it stops after silence again. **Test my microphone** says what is wrong with it: too soft, too loud or too much noise.
