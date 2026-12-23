@@ -8,3 +8,4 @@ pub mod music;
 pub mod sound;
 pub mod tts;
 pub mod transcriber;
+pub mod weak_mic;

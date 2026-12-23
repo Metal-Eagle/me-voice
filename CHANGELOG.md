@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.11.0 - 2026-12-23
+
+- New (Lab): **Weak microphone**, for a laptop with a noisy or soft microphone. me-voice now hears when you pause through fan noise and hiss, so silence is trimmed, text comes while you talk and it stops after silence again. **Test my microphone** says what is wrong with it: too soft, too loud or too much noise.
+
 ## 2.10.0 - 2026-12-23
 
 - Changed: **AI** is now an experiment on the Lab page. Switched on, the **AI** page appears in the menu. It stays on if you already use an AI provider, or screen or clipboard context; off means no AI shortcuts and no AI options in profiles.

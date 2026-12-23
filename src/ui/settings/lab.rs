@@ -1,6 +1,8 @@
 //! Lab page: experiments to try and give feedback about.
 
 use super::*;
+use crate::speech::transcriber::SAMPLE_RATE;
+use crate::speech::weak_mic;
 
 /// One experiment.
 struct Experiment {
@@ -15,6 +17,10 @@ const CODE_WORDS: Experiment = Experiment {
 const QUIET_VOICE: Experiment = Experiment {
     title: "Quiet voice",
     description: "Boosts soft speech, so you can talk quietly in an office.",
+};
+const WEAK_MIC: Experiment = Experiment {
+    title: "Weak microphone",
+    description: "For a laptop with a noisy or soft microphone. Hears when you pause, also through fan noise and hiss, so trimming, live text and stopping after silence work again.",
 };
 const VOICE_NOTES: Experiment = Experiment {
     title: "Voice notes",
@@ -75,6 +81,13 @@ impl SettingsApp {
         experiment(ui, &QUIET_VOICE, |ui| {
             toggle(ui, &mut self.edit.lab.quiet_voice);
         });
+
+        experiment(ui, &WEAK_MIC, |ui| {
+            toggle(ui, &mut self.edit.lab.weak_mic);
+        });
+        if self.edit.lab.weak_mic {
+            group(ui, |ui| self.mic_test_row(ui));
+        }
 
         experiment(ui, &VOICE_NOTES, |ui| {
             toggle(ui, &mut self.edit.lab.voice_notes);
@@ -141,6 +154,37 @@ impl SettingsApp {
         });
     }
 
+    /// Records a few seconds and says what is wrong with the microphone, if anything.
+    fn mic_test_row(&mut self, ui: &mut egui::Ui) {
+        let test = self.mic_test.clone();
+        let busy = matches!(*test.lock().unwrap(), MicTest::Listening);
+        setting_row(ui, "Test my microphone", "Talk normally for five seconds, with a short pause. The recording is not saved.", |ui| {
+            let label = if busy { "Listening…" } else { "Start" };
+            if ui.add_enabled(!busy, egui::Button::new(label)).clicked() {
+                *test.lock().unwrap() = MicTest::Listening;
+                let (test, microphone, ctx) = (test.clone(), self.edit.microphone.clone(), ui.ctx().clone());
+                std::thread::spawn(move || {
+                    *test.lock().unwrap() = match record(microphone.as_deref()) {
+                        Ok(sound) => MicTest::Done(weak_mic::check(&sound), Arc::new(sound)),
+                        Err(e) => MicTest::Failed(format!("Couldn't open the microphone: {e}")),
+                    };
+                    ctx.request_repaint();
+                });
+            }
+            if let MicTest::Done(_, sound) = &*test.lock().unwrap() {
+                if ui.button("Play it back").clicked() {
+                    let sound = sound.clone();
+                    std::thread::spawn(move || crate::speech::sound::play_samples_blocking(&sound, SAMPLE_RATE as u32));
+                }
+            }
+        });
+        match &*test.lock().unwrap() {
+            MicTest::Done(check, _) => hint(ui, &check.advice()),
+            MicTest::Failed(error) => hint(ui, error),
+            MicTest::NotRun | MicTest::Listening => {}
+        }
+    }
+
     fn lab_shortcut(&mut self, ui: &mut egui::Ui, action: LabAction) {
         let title = match action {
             LabAction::VoiceNote => "Voice notes shortcut",
@@ -163,6 +207,24 @@ impl SettingsApp {
             .chain(lab.iter().filter(|(_, a)| *a != action).map(|(hotkey, _)| hotkey.as_str()))
             .any(|other| id(other) == Some(mine))
     }
+}
+
+/// The microphone test on the Lab page.
+#[derive(Default)]
+pub(super) enum MicTest {
+    #[default]
+    NotRun,
+    Listening,
+    Failed(String),
+    /// The result and the recording (16 kHz).
+    Done(weak_mic::Check, Arc<Vec<f32>>),
+}
+
+/// Five seconds of the microphone as it is, without cleaning.
+fn record(microphone: Option<&str>) -> Result<Vec<f32>> {
+    let rec = crate::speech::audio::start(microphone, false)?;
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    Ok(rec.stop())
 }
 
 /// A card with the experiment, its switch and the feedback button.

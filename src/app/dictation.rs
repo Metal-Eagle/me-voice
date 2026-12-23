@@ -94,6 +94,11 @@ pub(super) fn raw_text(
     hints: &str,
 ) -> Result<String> {
     let model = pick_model(settings, light)?;
+    let natural = settings.lab.weak_mic.then(|| crate::speech::weak_mic::without_silence(samples));
+    let samples = natural.as_deref().unwrap_or(samples);
+    if samples.is_empty() {
+        return Ok(String::new());
+    }
     let boosted = settings.lab.quiet_voice.then(|| audio::boost_quiet(samples));
     let samples = boosted.as_deref().unwrap_or(samples);
     let words = cleanup::load_dictionary().prompt();

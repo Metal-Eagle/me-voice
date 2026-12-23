@@ -9,6 +9,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{InputCallbackInfo, SampleFormat, Stream};
 
 use crate::speech::transcriber::SAMPLE_RATE;
+use crate::speech::weak_mic::Cleaner;
 
 pub struct Recording {
     /// `None` when a test recording is played instead of the microphone.
@@ -16,6 +17,8 @@ pub struct Recording {
     buffer: Arc<Mutex<Vec<f32>>>,
     rate: u32,
     stop_test: Arc<std::sync::atomic::AtomicBool>,
+    /// Lab "Weak microphone": silences the noise between words on its way into `buffer`.
+    cleaner: Option<Arc<Mutex<Cleaner>>>,
 }
 
 /// Names of the microphones the system currently offers.
@@ -32,10 +35,11 @@ fn device_name(device: &cpal::Device) -> Option<String> {
 }
 
 /// Opens the chosen microphone (or the system default) and starts recording.
-/// Falls back to the default when the chosen one isn't connected.
-pub fn start(microphone: Option<&str>) -> Result<Recording> {
+/// Falls back to the default when the chosen one isn't connected. `clean` makes the
+/// moments without speech silent (Lab "Weak microphone").
+pub fn start(microphone: Option<&str>, clean: bool) -> Result<Recording> {
     if let Ok(path) = std::env::var("ME_VOICE_TEST_WAV") {
-        return start_test_recording(&path);
+        return start_test_recording(&path, clean);
     }
     let host = cpal::default_host();
     // Check the default device first: when the user's chosen microphone is already the default,
@@ -63,27 +67,30 @@ pub fn start(microphone: Option<&str>) -> Result<Recording> {
         1
     };
     let stored_rate = if decimate > 1 { target } else { input_rate };
+    let cleaner = clean.then(|| Arc::new(Mutex::new(Cleaner::new(stored_rate))));
     let buffer = Arc::new(Mutex::new(Vec::with_capacity(stored_rate as usize * 30)));
     let on_error = |e: cpal::Error| crate::app::log::write(&format!("microphone: {e}"));
 
     let stream = match supported.sample_format() {
         SampleFormat::F32 => {
             let buf = buffer.clone();
+            let clean = cleaner.clone();
             let mut dec = Decimator::new(decimate);
             device.build_input_stream(
                 config,
-                move |data: &[f32], _: &InputCallbackInfo| push_mono(&buf, &mut dec, data, channels, |s| s),
+                move |data: &[f32], _: &InputCallbackInfo| push_mono(&buf, clean.as_deref(), &mut dec, data, channels, |s| s),
                 on_error,
                 None,
             )?
         }
         SampleFormat::I16 => {
             let buf = buffer.clone();
+            let clean = cleaner.clone();
             let mut dec = Decimator::new(decimate);
             device.build_input_stream(
                 config,
                 move |data: &[i16], _: &InputCallbackInfo| {
-                    push_mono(&buf, &mut dec, data, channels, |s| s as f32 / i16::MAX as f32)
+                    push_mono(&buf, clean.as_deref(), &mut dec, data, channels, |s| s as f32 / i16::MAX as f32)
                 },
                 on_error,
                 None,
@@ -91,11 +98,12 @@ pub fn start(microphone: Option<&str>) -> Result<Recording> {
         }
         SampleFormat::I32 => {
             let buf = buffer.clone();
+            let clean = cleaner.clone();
             let mut dec = Decimator::new(decimate);
             device.build_input_stream(
                 config,
                 move |data: &[i32], _: &InputCallbackInfo| {
-                    push_mono(&buf, &mut dec, data, channels, |s| s as f32 / i32::MAX as f32)
+                    push_mono(&buf, clean.as_deref(), &mut dec, data, channels, |s| s as f32 / i32::MAX as f32)
                 },
                 on_error,
                 None,
@@ -107,8 +115,9 @@ pub fn start(microphone: Option<&str>) -> Result<Recording> {
     Ok(Recording {
         stream: Some(stream),
         buffer,
-        rate: stored_rate,
+        rate: if clean { target } else { stored_rate },
         stop_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        cleaner,
     })
 }
 
@@ -144,18 +153,28 @@ impl Decimator {
 
 fn push_mono<T: Copy>(
     buf: &Mutex<Vec<f32>>,
+    cleaner: Option<&Mutex<Cleaner>>,
     dec: &mut Decimator,
     data: &[T],
     channels: usize,
     to_f32: impl Fn(T) -> f32,
 ) {
-    let mut buf = buf.lock().unwrap();
     let ch = channels.max(1);
     let inv_ch = 1.0 / ch as f32;
-    for frame in data.chunks(ch) {
-        let sum: f32 = frame.iter().map(|&s| to_f32(s)).sum();
-        dec.push(sum * inv_ch, &mut buf);
+    let mono = data.chunks(ch).map(|frame| frame.iter().map(|&s| to_f32(s)).sum::<f32>() * inv_ch);
+    if let Some(cleaner) = cleaner {
+        let mut samples = Vec::new();
+        mono.for_each(|s| dec.push(s, &mut samples));
+        // Always the cleaner first, then the buffer, and both held until the sound has moved from
+        // one to the other: a copy made in between would miss a bit.
+        let mut cleaner = cleaner.lock().unwrap();
+        let mut cleaned = Vec::new();
+        cleaner.push(&samples, &mut cleaned);
+        buf.lock().unwrap().extend_from_slice(&cleaned);
+        return;
     }
+    let mut buf = buf.lock().unwrap();
+    mono.for_each(|s| dec.push(s, &mut buf));
 }
 
 impl Recording {
@@ -175,7 +194,12 @@ impl Recording {
 
     /// Copy of everything recorded so far as 16 kHz mono (for live transcription).
     pub fn snapshot(&self) -> Vec<f32> {
-        let samples = self.buffer.lock().unwrap().clone();
+        let cleaner = self.cleaner.as_ref().map(|c| c.lock().unwrap());
+        let mut samples = self.buffer.lock().unwrap().clone();
+        if let Some(cleaner) = cleaner {
+            // Also what the cleaner still holds back; the recording itself goes on.
+            cleaner.clone().finish(&mut samples);
+        }
         resample(&samples, self.rate, SAMPLE_RATE as u32)
     }
 
@@ -188,7 +212,14 @@ impl Recording {
 
     /// Loudness of the last ~2 seconds as `n` values from 0.0 to 1.0 (for the sound wave).
     pub fn levels(&self, n: usize) -> Vec<f32> {
-        levels_of(&self.buffer.lock().unwrap(), self.rate, n)
+        let held_back = self.cleaner.as_ref().map(|c| c.lock().unwrap().held_back()).unwrap_or_default();
+        let buffer = self.buffer.lock().unwrap();
+        if held_back.is_empty() {
+            return levels_of(&buffer, self.rate, n);
+        }
+        // Without it the wave would stand still for the first second.
+        let recent = buffer.len().saturating_sub(self.rate as usize * 2);
+        levels_of(&[&buffer[recent..], &held_back].concat(), self.rate, n)
     }
 
     /// Stops recording, closes the microphone and returns 16 kHz mono audio.
@@ -200,7 +231,11 @@ impl Recording {
     /// The OS audio stream is torn down on a background thread so transcription can begin immediately.
     pub fn stop_from(self, start: usize) -> Vec<f32> {
         self.stop_test.store(true, std::sync::atomic::Ordering::Relaxed);
-        let samples = std::mem::take(&mut *self.buffer.lock().unwrap());
+        let cleaner = self.cleaner.as_ref().map(|c| c.lock().unwrap());
+        let mut samples = std::mem::take(&mut *self.buffer.lock().unwrap());
+        if let Some(mut cleaner) = cleaner {
+            cleaner.finish(&mut samples);
+        }
         if let Some(stream) = self.stream {
             std::thread::spawn(move || {
                 let _ = stream.pause();
@@ -214,7 +249,7 @@ impl Recording {
 
 /// Testing: `ME_VOICE_TEST_WAV=<16 kHz wav>` plays that file in real time as if it came
 /// from the microphone (end-to-end tests without a person talking or sound playing).
-fn start_test_recording(path: &str) -> Result<Recording> {
+fn start_test_recording(path: &str, clean: bool) -> Result<Recording> {
     let mut reader = hound::WavReader::open(path)?;
     let spec = reader.spec();
     let full_scale = (1i64 << (spec.bits_per_sample - 1)) as f32;
@@ -225,18 +260,20 @@ fn start_test_recording(path: &str) -> Result<Recording> {
     let rate = spec.sample_rate;
     let buffer = Arc::new(Mutex::new(Vec::new()));
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (buf, flag) = (buffer.clone(), stop.clone());
+    let cleaner = clean.then(|| Arc::new(Mutex::new(Cleaner::new(rate))));
+    let (buf, flag, clean) = (buffer.clone(), stop.clone(), cleaner.clone());
     std::thread::spawn(move || {
         let chunk = rate as usize / 50; // 20 ms
         for part in samples.chunks(chunk).chain(std::iter::repeat_n(&[0.0f32; 320][..], 500)) {
             if flag.load(std::sync::atomic::Ordering::Relaxed) {
                 break;
             }
-            buf.lock().unwrap().extend_from_slice(part);
+            push_mono(&buf, clean.as_deref(), &mut Decimator::new(1), part, 1, |s| s);
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
     });
-    Ok(Recording { stream: None, buffer, rate, stop_test: stop })
+    let rate = if cleaner.is_some() { SAMPLE_RATE as u32 } else { rate };
+    Ok(Recording { stream: None, buffer, rate, stop_test: stop, cleaner })
 }
 
 /// Loudness of the last ~2 seconds of `samples` as `n` values from 0.0 to 1.0.
@@ -263,7 +300,7 @@ pub fn has_sound(samples: &[f32], rate: u32) -> bool {
     has_sound_at(samples, rate, DEFAULT_SILENCE_LEVEL)
 }
 
-fn has_sound_at(samples: &[f32], rate: u32, level: f32) -> bool {
+pub fn has_sound_at(samples: &[f32], rate: u32, level: f32) -> bool {
     levels_of(samples, rate, 8).iter().copied().fold(0.0, f32::max) >= level
 }
 

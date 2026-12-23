@@ -898,10 +898,10 @@ impl App {
         self.show_result_until = None;
         self.set_cancel_key(true);
         let recording = self.recording_id;
-        let microphone = self.active.microphone.clone();
+        let (microphone, clean) = (self.active.microphone.clone(), self.active.lab.weak_mic);
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
-            let result = audio::start(microphone.as_deref());
+            let result = audio::start(microphone.as_deref(), clean);
             let _ = proxy.send_event(UserEvent::Started { recording, result });
         });
         if self.active.insert_mode == InsertMode::T3 {
@@ -1802,7 +1802,7 @@ impl App {
             };
             // Just after a piece was cut off it's only silence: nothing new to show (and
             // Whisper would make up words).
-            if samples.len() < min_clip || !audio::has_sound(&samples, SAMPLE_RATE as u32) {
+            if samples.len() < min_clip || !audio::has_sound_at(&samples, SAMPLE_RATE as u32, settings.silence_level.min(audio::DEFAULT_SILENCE_LEVEL)) {
                 let _ = proxy.send_event(UserEvent::Partial { recording, text: String::new(), took: Duration::ZERO });
                 return;
             }

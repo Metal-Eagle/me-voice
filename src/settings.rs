@@ -172,6 +172,8 @@ pub struct LabSettings {
     pub code_words: bool,
     /// Boost soft speech before it is transcribed.
     pub quiet_voice: bool,
+    /// Find the pauses in the sound of a noisy or soft microphone.
+    pub weak_mic: bool,
     /// End with "as an email", "as a list" or "in English" and the AI rewrites the text.
     pub say_format: bool,
     /// Pause what other apps play while you dictate.

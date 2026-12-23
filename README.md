@@ -69,6 +69,7 @@ A menu on the left with these pages:
 - **Lab**: experiments, all off by default. They may change or disappear; the ones people like move to a normal page.
   - *Code words*: "camel case user name" becomes `userName` (also snake, kebab and Pascal case). A name ends at "end case", at punctuation, or at a word such as "and" or "then".
   - *Quiet voice*: boosts soft speech before it is transcribed.
+  - *Weak microphone*: for a laptop with a noisy or soft microphone. It learns the noise while you talk and makes the moments without speech silent, so trimming, live text and stopping after silence work through fan noise and hiss. Your voice itself is not changed, so it doesn't make a badly heard word clearer. The *Silence level* on the Behaviour page is not used while it is on. **Test my microphone** records five seconds (not saved) and says whether it is too soft, too loud or noisy.
   - *Voice notes*: a shortcut adds what you say to a Markdown file (default `me-voice notes.md` in Documents).
   - *Read selection aloud*: a shortcut copies the selected text and reads it with the Kokoro voice (English). Press it again to stop.
   - *Try again, better*: a shortcut transcribes the last dictation again with a larger model and replaces the pasted text. Press it before you type anything else. The audio stays in memory only.
@@ -344,6 +345,7 @@ src/
     update.rs        updates from GitHub releases
   speech/            sound in, text out
     audio.rs         microphone capture (open only while recording)
+    weak_mic.rs      finds the pauses in noisy sound (Lab)
     transcriber.rs   whisper.cpp wrapper, audio_ctx, idle unload
     models.rs        model list, download, checksum
     sound.rs         start/stop beeps

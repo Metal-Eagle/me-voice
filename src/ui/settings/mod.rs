@@ -110,6 +110,8 @@ struct SettingsApp {
     draw_times: Vec<std::time::Duration>,
     /// Result of the AI page's Test button, filled in by a background thread.
     ai_test: Arc<Mutex<Option<String>>>,
+    /// The Lab page's microphone test, filled in by a background thread.
+    mic_test: Arc<Mutex<lab::MicTest>>,
     /// The About page's update check, filled in by a background thread.
     update: Arc<Mutex<UpdateState>>,
     t3_installed: bool,
@@ -232,6 +234,7 @@ pub fn run() -> Result<()> {
         frames: 0,
         draw_times: Vec::new(),
         ai_test: Arc::new(Mutex::new(None)),
+        mic_test: Default::default(),
         update: Arc::new(Mutex::new(UpdateState::NotChecked)),
         t3_installed: crate::app::apps::t3_code_installed(),
         t3: Default::default(),

@@ -16,6 +16,9 @@ pub fn effective(settings: &Settings, app: Option<&str>, forced: Option<&str>) -
         out.context = ContextLevel::Off;
         out.context_clipboard = false;
     }
+    if out.lab.weak_mic {
+        out.silence_level = crate::speech::weak_mic::SILENCE_LEVEL;
+    }
     out
 }
 

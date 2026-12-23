@@ -66,7 +66,10 @@ pub fn run() -> Result<()> {
         let _ = ipc::send_to(&ipc::paragraph_socket(), Command::NewLine);
         return Ok(());
     };
-    let settings = Settings::load();
+    let mut settings = Settings::load();
+    if settings.lab.weak_mic {
+        settings.silence_level = crate::speech::weak_mic::SILENCE_LEVEL;
+    }
     if !models::find(&settings.model_id).is_some_and(|m| m.is_downloaded()) {
         return Err(anyhow!("paragraph: the speech model is not downloaded yet (Settings → Speech)"));
     }
@@ -74,7 +77,7 @@ pub fn run() -> Result<()> {
     ipc::listen_on(&ipc::paragraph_socket(), move |cmd| {
         let _ = cmd_tx.send(cmd);
     })?;
-    let rec = audio::start(settings.microphone.as_deref())?;
+    let rec = audio::start(settings.microphone.as_deref(), settings.lab.weak_mic)?;
     crate::app::log::write("paragraph window: listening");
 
     let transcriber = Arc::new(Mutex::new(Transcriber::new()));
