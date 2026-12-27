@@ -1,9 +1,10 @@
 # Changelog
 
-## Unreleased
+## 2.13.0 - 2026-12-27
 
 - New: two extra English models from FUTO on the Speech page, **ASR4ALL medium** (215 MB) and **ASR4ALL large** (375 MB). They add punctuation and capitals by themselves. English only; your current model stays the default.
   - They don't use the word list on the Words page as a hint while listening. Replacements and snippets still work.
+- Includes everything from 2.11.0 and 2.12.0 below (they were not published on GitHub): **Weak microphone** on the Lab page, and **Fix last dictation** remembers the names you correct.
 
 ## 2.12.0 - 2026-12-23
 
