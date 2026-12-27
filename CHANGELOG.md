@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- New: two extra English models from FUTO on the Speech page, **ASR4ALL medium** (215 MB) and **ASR4ALL large** (375 MB). They add punctuation and capitals by themselves. English only; your current model stays the default.
+  - They don't use the word list on the Words page as a hint while listening. Replacements and snippets still work.
+
 ## 2.12.0 - 2026-12-23
 
 - New: **Fix last dictation** learns by itself. Correct a misheard name, click **Paste fixed text**, and me-voice remembers it for next time. A small note says what was remembered, with **Undo**.

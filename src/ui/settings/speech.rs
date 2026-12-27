@@ -2,6 +2,8 @@
 
 use super::*;
 
+const ASR4ALL_LICENSE: &str = "https://huggingface.co/futo-org/asr4all-m/blob/main/LICENSE";
+
 impl SettingsApp {
     pub(super) fn speech_page(&mut self, ui: &mut egui::Ui) {
         page_header(ui, "Speech", "Which microphone to listen to, and how speech is recognised.");
@@ -35,6 +37,14 @@ impl SettingsApp {
         }
         for (label, section) in model_sections(&models) {
             theme::section_label(ui, &label);
+            if section.iter().any(|m| m.engine == Engine::Asr4All) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.label(egui::RichText::new("English only. Doesn't use your word list as a hint. Free to use, but not for surveillance or profiling:").size(12.5).weak());
+                    ui.hyperlink_to(egui::RichText::new("FUTO's license").size(12.5), ASR4ALL_LICENSE);
+                });
+                ui.add_space(4.0);
+            }
             self.model_grid(ui, &section);
             ui.add_space(12.0);
         }
@@ -289,6 +299,7 @@ pub(super) fn model_sections(models: &[Model]) -> Vec<(String, Vec<Model>)> {
 pub(super) fn section_label(model: &Model) -> String {
     let engine = match (model.engine, model.acft) {
         (Engine::Parakeet, _) => "PARAKEET V3",
+        (Engine::Asr4All, _) => "FUTO ASR4ALL",
         (Engine::Whisper, true) => "WHISPER (FUTO ACFT)",
         (Engine::Whisper, false) => "WHISPER",
     };
@@ -361,5 +372,8 @@ mod tests {
         assert_eq!(section_label(&parakeet), "PARAKEET V3 · 2 LANGUAGES");
         let english = model(r#"{"id":"e","name":"E","url":"u","file":"e.bin","sha256":null,"languages":["en"],"acft":true}"#);
         assert_eq!(section_label(&english), "WHISPER (FUTO ACFT) · ENGLISH");
+        let asr4all = crate::speech::models::find("asr4all-m").unwrap();
+        assert_eq!(section_label(&asr4all), "FUTO ASR4ALL · ENGLISH");
+        assert_eq!(model_title(&asr4all), ("ASR4ALL medium".into(), "Light and fast".into()));
     }
 }

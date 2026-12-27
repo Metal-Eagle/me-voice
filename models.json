@@ -91,6 +91,90 @@
           "sha256": null
         }
       ]
+    },
+    {
+      "id": "asr4all-m",
+      "name": "ASR4ALL medium (light and fast)",
+      "engine": "asr4all",
+      "file": "asr4all-m",
+      "sha256": null,
+      "languages": ["en"],
+      "acft": false,
+      "sizeMb": 215,
+      "files": [
+        {
+          "url": "https://huggingface.co/futo-org/asr4all-m/resolve/7d6e9145109a5bece4f05831d046e93d27e38a99/onnx/asr4all.onnx.data",
+          "file": "asr4all.onnx.data",
+          "sha256": "f915ab3cb21b0012b8c65214d8920b349ae8ddaa133511407b605dd8d6ae54a6"
+        },
+        {
+          "url": "https://huggingface.co/futo-org/asr4all-m/resolve/7d6e9145109a5bece4f05831d046e93d27e38a99/onnx/stream_c64r16.onnx",
+          "file": "stream_c64r16.onnx",
+          "sha256": "ff1d6c4431a7f62b02089d3fc35fefffc5edd5022974e4a891ed61ec363d927c"
+        },
+        {
+          "url": "https://huggingface.co/futo-org/asr4all-m/resolve/7d6e9145109a5bece4f05831d046e93d27e38a99/onnx/pcec_c64.onnx",
+          "file": "pcec_c64.onnx",
+          "sha256": "5550c150a8935127c191d0ee3d65607c32fbd41b34ba10b9ad71d9189f56a35b"
+        },
+        {
+          "url": "https://huggingface.co/futo-org/asr4all-m/resolve/7d6e9145109a5bece4f05831d046e93d27e38a99/onnx/pcec_c64_flush.onnx",
+          "file": "pcec_c64_flush.onnx",
+          "sha256": "85089b3f00e874766f56646aaba7d47f73f3529d2321e59313fc7fcef241356e"
+        },
+        {
+          "url": "https://huggingface.co/futo-org/asr4all-m/resolve/7d6e9145109a5bece4f05831d046e93d27e38a99/onnx/metadata.json",
+          "file": "metadata.json",
+          "sha256": "e32f62550eaf2de70fadf7bd043ee96e1e34a9c3cb74ca968e5d5f258538edc5"
+        },
+        {
+          "url": "https://huggingface.co/futo-org/asr4all-m/resolve/7d6e9145109a5bece4f05831d046e93d27e38a99/LICENSE",
+          "file": "LICENSE",
+          "sha256": "83b76d2789c7c8e2d0e9249875ac4cb4130e661bb508cce8a5de54f8dbd77984"
+        }
+      ]
+    },
+    {
+      "id": "asr4all-l",
+      "name": "ASR4ALL large (more accurate)",
+      "engine": "asr4all",
+      "file": "asr4all-l",
+      "sha256": null,
+      "languages": ["en"],
+      "acft": false,
+      "sizeMb": 375,
+      "files": [
+        {
+          "url": "https://huggingface.co/futo-org/asr4all-l/resolve/79d1c23bc8f1174cee576b40bbaa0118bd95abed/onnx/asr4all.onnx.data",
+          "file": "asr4all.onnx.data",
+          "sha256": "4d03c883a8947e70a55de6e56705b153639739ae6c22a2707193be995143c281"
+        },
+        {
+          "url": "https://huggingface.co/futo-org/asr4all-l/resolve/79d1c23bc8f1174cee576b40bbaa0118bd95abed/onnx/stream_c64r16.onnx",
+          "file": "stream_c64r16.onnx",
+          "sha256": "d1a4fc405c7772521b480829725616403c5590b1a5de303564034a0fd2ff73cb"
+        },
+        {
+          "url": "https://huggingface.co/futo-org/asr4all-l/resolve/79d1c23bc8f1174cee576b40bbaa0118bd95abed/onnx/pcec_c64.onnx",
+          "file": "pcec_c64.onnx",
+          "sha256": "2a8a312255ca284021b7a2d63907ea52668a8f4ecccbaeb17f1d3233e8812bd6"
+        },
+        {
+          "url": "https://huggingface.co/futo-org/asr4all-l/resolve/79d1c23bc8f1174cee576b40bbaa0118bd95abed/onnx/pcec_c64_flush.onnx",
+          "file": "pcec_c64_flush.onnx",
+          "sha256": "25ef88e1370436874c7777c8a525e03690cdc7fc9527f10d975147cb7cfa7229"
+        },
+        {
+          "url": "https://huggingface.co/futo-org/asr4all-l/resolve/79d1c23bc8f1174cee576b40bbaa0118bd95abed/onnx/metadata.json",
+          "file": "metadata.json",
+          "sha256": "63c6b2b00249d904e40092483626eb1e4578cea0753845a2c2a2fe9bb4ff7708"
+        },
+        {
+          "url": "https://huggingface.co/futo-org/asr4all-l/resolve/79d1c23bc8f1174cee576b40bbaa0118bd95abed/LICENSE",
+          "file": "LICENSE",
+          "sha256": "83b76d2789c7c8e2d0e9249875ac4cb4130e661bb508cce8a5de54f8dbd77984"
+        }
+      ]
     }
   ]
 }

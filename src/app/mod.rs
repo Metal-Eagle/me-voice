@@ -1115,7 +1115,7 @@ impl App {
             // Load the main model first so short dictations never wait behind the preview model.
             let wanted: Vec<_> = [pick_model(&settings, false), pick_model(&settings, true)].into_iter().flatten().collect();
             for m in wanted {
-                if let Err(e) = transcriber.lock().unwrap().preload(&m.path(), m.engine) {
+                if let Err(e) = transcriber.lock().unwrap().preload(&m.path(), m.engine, settings.threads) {
                     log::write(&format!("preload: {e}"));
                 }
             }

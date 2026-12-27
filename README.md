@@ -294,10 +294,11 @@ The available models are listed in [`models.json`](models.json). The default is 
 
 **To switch model or language:** open Settings → **Speech**, click a model card (**Download** first if it isn't ready), choose the language (**Auto**, **English**, **Nederlands**, or more under *More languages*), and **Save**.
 
-There are two engines:
+There are three engines:
 
 - **Whisper** (whisper.cpp): English and multilingual models. English-only models always transcribe as English.
 - **Parakeet TDT 0.6B v3** (NVIDIA, int8 ONNX): 25 European languages with automatic language detection. Choose **Auto** to let it detect the language. It is a folder of four files (about 640 MB), downloaded together.
+- **FUTO ASR4ALL** (ONNX, medium and large): small English-only models with their own punctuation and capitals. They run on the CPU and don't use the dictionary words as a hint; replacements and snippets still work. On 73 LibriSpeech clips 5.9% (medium) and 4.4% (large) of the words were wrong.
 
 **To add a model:** copy `models.json` to the settings folder and add an entry:
 
@@ -313,7 +314,7 @@ There are two engines:
 }
 ```
 
-- The model must be a whisper.cpp (GGML) `.bin` file, unless `"engine": "parakeet"` is set. A Parakeet model is a folder: list its files in `"files"` (each with `url`, `file` and `sha256`) instead of `url`.
+- The model must be a whisper.cpp (GGML) `.bin` file, unless `"engine"` is `"parakeet"` or `"asr4all"`. Those models are a folder: list its files in `"files"` (each with `url`, `file` and `sha256`) instead of `url`.
 - `"sizeMb"` is the approximate download size shown on the Speech page.
 - Set `"acft": true` only for ACFT-finetuned models. Those can skip Whisper's 30-second padding, which makes short dictations much faster.
 - `sha256` is checked after download when it's set.
@@ -347,6 +348,7 @@ src/
     audio.rs         microphone capture (open only while recording)
     weak_mic.rs      finds the pauses in noisy sound (Lab)
     transcriber.rs   whisper.cpp wrapper, audio_ctx, idle unload
+    asr4all.rs       FUTO ASR4ALL models (ONNX)
     models.rs        model list, download, checksum
     sound.rs         start/stop beeps
   text/              what happens to the text
@@ -372,4 +374,5 @@ src/
 ## Licences
 
 - The app source is licensed under [MIT](LICENSE). Dependencies and model files have their own licenses and terms.
-- The models are OpenAI Whisper finetuned by FUTO. OpenAI's Whisper weights are MIT, and FUTO's whisper-acft code is MIT. The model files themselves don't state a licence, so check with FUTO before redistributing them.
+- The ASR4ALL models are downloaded unchanged from FUTO, under the [FUTO Model Weights License](https://huggingface.co/futo-org/asr4all-m/blob/main/LICENSE). Dictation and commercial use are allowed; surveillance, profiling and the other uses it lists are not. A copy is saved next to the model.
+- The Whisper models are OpenAI Whisper finetuned by FUTO. OpenAI's Whisper weights are MIT, and FUTO's whisper-acft code is MIT. The model files themselves don't state a licence, so check with FUTO before redistributing them.

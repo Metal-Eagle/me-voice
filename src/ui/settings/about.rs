@@ -88,7 +88,7 @@ impl SettingsApp {
 
 /// Buttons that open the models folder, the settings folder and the log.
 fn folder_rows(ui: &mut egui::Ui) {
-    setting_row(ui, "Models", "FUTO Whisper ACFT, stored on this computer.", |ui| {
+    setting_row(ui, "Models", "Speech models, stored on this computer.", |ui| {
         if ui.button("Open folder").clicked() {
             let _ = std::fs::create_dir_all(models_dir());
             open_path(&models_dir());

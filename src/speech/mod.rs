@@ -1,5 +1,6 @@
 //! Sound in, text out: the microphone, the speech models and the transcriber.
 
+pub mod asr4all;
 pub mod audio;
 pub mod busy;
 pub mod dnd;

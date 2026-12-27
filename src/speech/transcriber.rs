@@ -1,5 +1,5 @@
 //! Speech engines behind one wrapper: loads the model on first use and unloads it again
-//! when idle. Whisper (whisper.cpp) and Parakeet (ONNX) are both supported.
+//! when idle. Whisper (whisper.cpp), Parakeet and FUTO ASR4ALL (both ONNX) are supported.
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
@@ -10,6 +10,7 @@ use transcribe_rs::onnx::parakeet::{ParakeetModel, ParakeetParams};
 use transcribe_rs::onnx::Quantization;
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState};
 
+use crate::speech::asr4all::Asr4All;
 use crate::speech::models::Engine;
 
 pub const SAMPLE_RATE: usize = 16_000;
@@ -29,11 +30,12 @@ const NON_ACFT_AUDIO_CTX_MIN: i32 = 384;
 /// Main model plus (optionally) a small, fast one for the live preview.
 const MAX_LOADED: usize = 2;
 
-/// A loaded speech model of either engine.
+/// A loaded speech model of one of the engines.
 enum Loaded {
     /// The state (work buffers) is created at load time and reused, so even the first run skips allocating it.
     Whisper(WhisperContext, WhisperState),
     Parakeet(Box<ParakeetModel>),
+    Asr4All(Box<Asr4All>),
 }
 
 pub struct Transcriber {
@@ -53,7 +55,8 @@ pub struct Request<'a> {
     pub light: bool,
     /// Set to true to stop this transcription early (live preview when you stop talking).
     pub abort: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    /// CPU threads for Whisper; 0 = pick automatically.
+    /// CPU threads for Whisper and ASR4ALL; 0 = pick automatically. ASR4ALL uses the number
+    /// from when it was loaded.
     pub threads: u32,
 }
 
@@ -78,13 +81,13 @@ impl Transcriber {
 
     /// Loads a model ahead of time (when you start talking), so the first
     /// transcription doesn't have to wait for it.
-    pub fn preload(&mut self, model_path: &Path, engine: Engine) -> Result<()> {
-        self.load(model_path, engine)?;
+    pub fn preload(&mut self, model_path: &Path, engine: Engine, threads: u32) -> Result<()> {
+        self.load(model_path, engine, threads)?;
         self.last_used = Instant::now();
         Ok(())
     }
 
-    fn load(&mut self, model_path: &Path, engine: Engine) -> Result<&mut Loaded> {
+    fn load(&mut self, model_path: &Path, engine: Engine, threads: u32) -> Result<&mut Loaded> {
         if let Some(i) = self.loaded.iter().position(|(p, _)| p == model_path) {
             return Ok(&mut self.loaded[i].1);
         }
@@ -102,6 +105,11 @@ impl Transcriber {
                 let model = ParakeetModel::load(model_path, &Quantization::Int8)
                     .map_err(|e| anyhow!("loading model {}: {e}", model_path.display()))?;
                 Loaded::Parakeet(Box::new(model))
+            }
+            Engine::Asr4All => {
+                let model = Asr4All::load(model_path, asr4all_threads(threads))
+                    .map_err(|e| anyhow!("loading model {}: {e:#}", model_path.display()))?;
+                Loaded::Asr4All(Box::new(model))
             }
         };
         crate::app::log::write(&format!(
@@ -121,10 +129,14 @@ impl Transcriber {
         if req.abort.as_ref().is_some_and(|a| a.load(std::sync::atomic::Ordering::Relaxed)) {
             return Ok(String::new());
         }
-        let loaded = self.load(req.model_path, req.engine)?;
+        let loaded = self.load(req.model_path, req.engine, req.threads)?;
         let text = match loaded {
             Loaded::Whisper(_ctx, state) => whisper_text(state, samples, req)?,
             Loaded::Parakeet(model) => parakeet_text(model, samples)?,
+            Loaded::Asr4All(model) => {
+                let stop = || req.abort.as_ref().is_some_and(|a| a.load(std::sync::atomic::Ordering::Relaxed));
+                model.transcribe(samples, stop).map_err(|e| anyhow!("transcribing: {e:#}"))?
+            }
         };
         self.last_used = Instant::now();
         Ok(text.trim().to_string())
@@ -429,6 +441,12 @@ pub fn thread_count(setting: u32) -> i32 {
     }
     let logical = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     auto_threads_for(logical, physical_cores()) as i32
+}
+
+/// ASR4ALL is small: more than four threads hardly helped, so automatic stops there.
+fn asr4all_threads(setting: u32) -> usize {
+    let threads = thread_count(setting) as usize;
+    if setting == 0 { threads.min(4) } else { threads }
 }
 
 /// Picks thread count from physical cores when known (avoiding hyperthreads and slow LP-E

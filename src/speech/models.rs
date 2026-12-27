@@ -24,6 +24,7 @@ pub enum Engine {
     #[default]
     Whisper,
     Parakeet,
+    Asr4All,
 }
 
 /// One file of a model that is stored as a folder (for example Parakeet's several ONNX files).
